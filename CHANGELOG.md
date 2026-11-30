@@ -10,6 +10,7 @@
 - **Barra lateral mais discreta:** logo menor e uma barrinha vermelha marcando a aba aberta.
 - **Conteúdo centralizado com largura máxima:** em monitores grandes as telas não esticam mais de ponta a ponta.
 - **Fila e histórico vazios viram um convite**, com botão **Novo download**, em vez de um aviso solto no meio da tela.
+- **Janelas estreitas:** o título do vídeo e os avisos longos quebram linha em vez de aparecerem cortados.
 
 ## [2.2.4]
 

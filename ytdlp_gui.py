@@ -1725,6 +1725,12 @@ class App(ctk.CTk):
         self.lbl_stats = lbl(txt, "", muted=True, size=12, anchor="w", justify="left", wraplength=640)
         self.lbl_stats.pack(anchor="w", fill="x", pady=(4, 0))
 
+        def fit_text(e):  # largura disponível muda com a janela: quebre o texto em vez de cortar
+            largura = max(180, e.width - 4)
+            for l in (self.lbl_title, self.lbl_meta, self.lbl_stats):
+                l.configure(wraplength=largura)
+        txt.bind("<Configure>", fit_text, add="+")
+
         # --- opções
         c = card(wrap)
         c.pack(fill="x", pady=6)
@@ -1768,8 +1774,10 @@ class App(ctk.CTk):
             om.pack(anchor="w", pady=(2, 0))
             setattr(self, attr, om)
 
-        lbl(tab, "MP4 fica em H.264/AAC (compatível com WhatsApp, TVs e celulares); MKV/WEBM mantêm o codec original.",
-            muted=True, size=12).pack(anchor="w", pady=(0, 4))
+        mp4_note = lbl(tab, "MP4 fica em H.264/AAC (compatível com WhatsApp, TVs e celulares); MKV/WEBM mantêm o codec original.",
+                       muted=True, size=12)
+        mp4_note.pack(anchor="w", pady=(0, 4))
+        tab.bind("<Configure>", lambda e, l=mp4_note: l.configure(wraplength=max(200, e.width - 8)), add="+")
 
         # faixas de áudio: só aparecem quando há mais de uma para escolher (antes disso a tela fica limpa)
         self.audio_box = ctk.CTkFrame(tab, fg_color="transparent")
@@ -1871,8 +1879,7 @@ class App(ctk.CTk):
         self.empty_q.pack(fill="x", pady=(6, 0))
 
         self.qframe = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
-        self.qframe.pack(fill="both", expand=True)
-        self._update_queue_nav()
+        self._update_queue_nav()  # fila vazia: só o convite aparece (a lista entra quando houver item)
         return page
 
     # ------------------------------------------------------------ página: histórico
@@ -1915,13 +1922,22 @@ class App(ctk.CTk):
             self.lbl_hempty.configure(
                 text="Nada encontrado." if self.history else "Ainda não há downloads no histórico."
             )
-            if not self.btn_hempty.winfo_manager():
+            # o convite só vale quando o histórico está vazio de verdade (busca sem resultado não é convite)
+            if self.history:
+                self.btn_hempty.pack_forget()
+            elif not self.btn_hempty.winfo_manager():
                 self.btn_hempty.pack(pady=(6, 0))
+            if not self.empty_h.winfo_manager():
+                # a lista é um CTkScrollableFrame: reempacotar é o jeito de deixá-la depois do convite
+                self.empty_h.pack(pady=(10, 0))
+                self.hframe.pack_forget()
+                self.hframe.pack(fill="both", expand=True)
             self.btn_hmore.pack_forget()
             self.lbl_hmore.pack_forget()
             return
         self.lbl_hempty.configure(text="")
         self.btn_hempty.pack_forget()
+        self.empty_h.pack_forget()
         self._history_more()
 
     def _history_more(self):
@@ -2919,13 +2935,15 @@ class App(ctk.CTk):
         empty = getattr(self, "empty_q", None)
         if empty is None:
             return
+        # decide pela situação do convite (frame comum); a lista é um CTkScrollableFrame,
+        # cujo pack() é redirecionado para um frame interno e não responde a winfo_manager()
         if n:
-            empty.pack_forget()
-            if not self.qframe.winfo_manager():
+            if empty.winfo_manager():
+                empty.pack_forget()
                 self.qframe.pack(fill="both", expand=True)
-        else:
-            empty.pack(fill="x", pady=(6, 0))
+        elif not empty.winfo_manager():
             self.qframe.pack_forget()
+            empty.pack(fill="x", pady=(6, 0))
 
     def _add_clicked(self):
         url = self._url()

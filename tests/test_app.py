@@ -311,6 +311,16 @@ check("UI: uma única faixa dispensa a lista (aba mais baixa)",
 app._on_info(URL, INFO)
 pump(0.1)
 
+# textos longos: quebram linha com a largura disponível em vez de serem cortados
+w0, h0 = app.winfo_width(), app.winfo_height()
+app.geometry("1000x760")
+pump(0.3)
+check("UI: título acompanha a largura disponível (quebra em vez de cortar)",
+      app.lbl_title.cget("wraplength") == app.lbl_title.master.winfo_width() - 4,
+      (app.lbl_title.cget("wraplength"), app.lbl_title.master.winfo_width()))
+app.geometry(f"{w0}x{h0}")
+pump(0.2)
+
 # miniatura
 from PIL import Image  # noqa: E402
 
@@ -1457,7 +1467,12 @@ app.v_hsearch.set("mix")
 check("histórico: busca filtra a lista", len(app.hframe.winfo_children()) == 1, len(app.hframe.winfo_children()))
 app.v_hsearch.set("zzz")
 check("histórico: busca sem resultado avisa", "Nada encontrado" in app.lbl_hempty.cget("text"))
+pump(0.05)
+check("histórico: busca sem resultado não mostra o convite de download", not app.btn_hempty.winfo_ismapped())
+check("histórico: busca sem resultado mantém o aviso na tela", app.empty_h.winfo_ismapped())
 app.v_hsearch.set("")
+pump(0.05)
+check("histórico: com itens, o convite some", not app.empty_h.winfo_ismapped())
 app._reuse_url("https://x/9")
 check("histórico: 'Usar de novo' coloca o link na tela de download", app._url() == "https://x/9")
 app._copy_text("https://x/9")
@@ -1470,6 +1485,10 @@ check("histórico: limite de itens respeitado", len(app.history) == g.HISTORY_MA
 g.messagebox.askyesno = lambda *a, **k: True
 app._clear_history()
 check("histórico: limpar apaga tudo (com confirmação)", app.history == [] and g.load_history() == [])
+pump(0.05)
+check("histórico: ao limpar, o convite volta acima da lista",
+      app.btn_hempty.winfo_manager() == "pack" and app.empty_h.winfo_y() < app.hframe._parent_frame.winfo_y(),
+      (app.btn_hempty.winfo_manager(), app.empty_h.winfo_y(), app.hframe._parent_frame.winfo_y()))
 app._show("download")
 app._record_history(fake_item, "Concluído")
 check("histórico: aba fechada não redesenha a lista (só marca para depois)", app.hist_dirty and len(app.hframe.winfo_children()) == 0)
