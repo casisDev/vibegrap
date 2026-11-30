@@ -241,6 +241,12 @@ SEL_H = ("#f7bcbc", "#712020")
 DONE = TXT                           # item concluído: texto normal (preto/branco), sem verde, para manter a paleta
 RED = ("#b91c1c", "#f87171")         # texto de erro
 
+# espaçamento e largura do conteúdo: em telas grandes nada estica de ponta a ponta
+PAD_PAGE = 28                        # margem lateral das páginas
+MAX_CONTENT = 1120                   # largura máxima do conteúdo (centralizado)
+TAB_H_AUDIO = 356                    # aba "Formato e áudio" com a lista de faixas
+TAB_H_SEM_AUDIO = 250                # aba sem a lista (só aparece quando há mais de uma faixa)
+
 
 # ---------------------------------------------------------------- utilidades
 def load_settings():
@@ -1475,6 +1481,7 @@ class App(ctk.CTk):
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nsew")
         self._build_total(content)
+        self._set_total_active(False)
 
     def _build_page(self, name):
         """Monta a página na primeira vez que ela é aberta (as demais ficam só como lugar vazio)."""
@@ -1504,11 +1511,11 @@ class App(ctk.CTk):
         if Image is not None and os.path.isfile(logo):
             try:  # o logo é opcional: se algo falhar com imagens, o app abre mesmo assim
                 img = trimmed_logo(logo)
-                w = 172  # largura útil da barra lateral; a altura segue a proporção do logo (sem distorcer)
+                w = 148  # largura útil da barra lateral; a altura segue a proporção do logo (sem distorcer)
                 self.logo_img = ctk.CTkImage(img, size=(w, max(1, round(w * img.height / img.width))))
-                card = ctk.CTkFrame(head, fg_color="#000000", corner_radius=14)  # faixa preta: o logo é branco/vermelho
-                card.pack(fill="x")
-                ctk.CTkLabel(card, image=self.logo_img, text="").pack(padx=10, pady=10)
+                card = ctk.CTkFrame(head, fg_color="#000000", corner_radius=12)  # faixa preta: o logo é branco/vermelho
+                card.pack(anchor="w")
+                ctk.CTkLabel(card, image=self.logo_img, text="").pack(padx=8, pady=8)
                 logo_ok = True
             except Exception:
                 pass
@@ -1524,14 +1531,20 @@ class App(ctk.CTk):
             ("tools", "Ferramentas"),
             ("log", "Registro"),
         ]
+        self.nav_ind = {}
         for i, (key, text) in enumerate(items, start=1):
+            rowf = ctk.CTkFrame(side, fg_color="transparent")
+            rowf.grid(row=i, column=0, sticky="ew", padx=12, pady=1)
+            ind = ctk.CTkFrame(rowf, width=3, height=22, fg_color="transparent", corner_radius=2)
+            ind.place(x=2, rely=0.5, anchor="w")
             b = ctk.CTkButton(
-                side, text=text, anchor="w", height=40, corner_radius=10,
+                rowf, text=text, anchor="w", height=38, corner_radius=10,
                 fg_color="transparent", hover_color=SOFT_H, text_color=TXT,
                 font=font(14), command=lambda k=key: self._show(k),
             )
-            b.grid(row=i, column=0, sticky="ew", padx=14, pady=2)
+            b.pack(fill="x", padx=(12, 0))
             self.nav[key] = b
+            self.nav_ind[key] = ind
 
         self.btn_update = ctk.CTkButton(
             side, text="Verificar atualização", height=36, corner_radius=10, fg_color=SOFT,
@@ -1556,6 +1569,10 @@ class App(ctk.CTk):
         for key, b in self.nav.items():
             active = key == name
             b.configure(fg_color=SOFT if active else "transparent")
+            ind = self.nav_ind.get(key)
+            if ind is not None:
+                ind.configure(fg_color=ACCENT if active else "transparent")
+        self._update_total_visibility()
 
     def _header(self, parent, title, subtitle):
         box = ctk.CTkFrame(parent, fg_color="transparent")
@@ -1564,11 +1581,33 @@ class App(ctk.CTk):
         lbl(box, subtitle, muted=True, size=13).pack(anchor="w", pady=(2, 0))
         return box
 
+    def _fit(self, host, wrap, padx=PAD_PAGE, maxw=MAX_CONTENT, pady=None):
+        """Margem nas laterais e largura máxima centralizada (telas grandes não esticam tudo)."""
+        def on_conf(e):
+            extra = max(0, (e.width - maxw) // 2)
+            opts = {"padx": (padx + extra, padx + extra)}
+            if pady is not None:
+                opts["pady"] = pady
+            try:
+                wrap.pack_configure(**opts)
+            except tk.TclError:  # widget já destruído (fechando o programa)
+                pass
+        host.bind("<Configure>", on_conf, add="+")
+        return wrap
+
     # ------------------------------------------------------------ painel de progresso total
     def _build_total(self, parent):
-        tc = card(parent)
-        tc.grid(row=1, column=0, sticky="ew", padx=28, pady=(4, 22))
+        tc = self.total_card = card(parent)
+        tc.grid(row=1, column=0, sticky="ew", padx=PAD_PAGE, pady=(4, 22))
         tc.columnconfigure(0, weight=1)
+
+        def on_conf(e):
+            extra = max(0, (e.width - MAX_CONTENT) // 2)
+            try:
+                tc.grid_configure(padx=(PAD_PAGE + extra, PAD_PAGE + extra))
+            except tk.TclError:
+                pass
+        parent.bind("<Configure>", on_conf, add="+")
 
         head = ctk.CTkFrame(tc, fg_color="transparent")
         head.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 6))
@@ -1586,6 +1625,8 @@ class App(ctk.CTk):
 
         stats = ctk.CTkFrame(tc, fg_color="transparent")
         stats.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 14))
+        self.total_stats = stats
+        self.total_active = None
         self.stat = {}
         for i, (key, caption) in enumerate(
             (("items", "Itens"), ("bytes", "Baixado / Total"), ("speed", "Velocidade"), ("eta", "Tempo restante"))
@@ -1596,6 +1637,29 @@ class App(ctk.CTk):
             value.grid(row=1, column=i, sticky="w")
             self.stat[key] = value
 
+    def _update_total_visibility(self):
+        """O painel de progresso só interessa nas telas de download e fila."""
+        if not getattr(self, "total_card", None):
+            return
+        if self.current_page in ("download", "queue"):
+            self.total_card.grid()
+        else:
+            self.total_card.grid_remove()
+
+    def _set_total_active(self, active):
+        """Sem download em andamento o painel fica só com a linha de status (sem barra/números)."""
+        if not getattr(self, "total_card", None) or active == getattr(self, "total_active", None):
+            return
+        self.total_active = active
+        if active:
+            self.bar_total.grid()
+            self.total_stats.grid()
+            self.lbl_pct.grid()
+        else:
+            self.bar_total.grid_remove()
+            self.total_stats.grid_remove()
+            self.lbl_pct.grid_remove()
+
     # ------------------------------------------------------------ página: novo download
     def _page_download(self, parent):
         # a página é um quadro comum (para o tkraise funcionar); a rolagem fica dentro dele
@@ -1603,21 +1667,22 @@ class App(ctk.CTk):
 
         # --- destino e ações: barra fixa no rodapé (sempre visível, sem precisar rolar)
         c = card(page)
-        c.pack(side="bottom", fill="x", padx=28, pady=(6, 10))
+        c.pack(side="bottom", fill="x", padx=PAD_PAGE, pady=(6, 10))
+        self._fit(page, c, pady=(6, 10))
         row = ctk.CTkFrame(c, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=14)
+        row.pack(fill="x", padx=16, pady=12)
         row.columnconfigure(1, weight=1)
         lbl(row, "Salvar em", muted=True).grid(row=0, column=0, sticky="w", padx=(0, 10))
         entry(row, self.v_folder).grid(row=0, column=1, sticky="ew")
         btn(row, "Escolher…", self._choose_folder, "soft", width=92).grid(row=0, column=2, padx=(8, 0))
-        btn(row, "Abrir", lambda: open_folder(self.v_folder.get()), "ghost", width=56).grid(row=0, column=3, padx=(2, 12))
-        btn(row, "Adicionar à fila", self._add_clicked, "soft", width=140).grid(row=0, column=4, padx=(0, 8))
-        btn(row, "Baixar agora", self._download_now, "primary", width=130).grid(row=0, column=5)
+        btn(row, "Abrir", lambda: open_folder(self.v_folder.get()), "ghost", width=52).grid(row=0, column=3, padx=(2, 0))
+        btn(row, "Baixar agora", self._download_now, "primary", width=130).grid(row=0, column=4, padx=(18, 0))
 
         scroll = ctk.CTkScrollableFrame(page, fg_color="transparent", corner_radius=0)
         scroll.pack(fill="both", expand=True)
         wrap = ctk.CTkFrame(scroll, fg_color="transparent")
-        wrap.pack(fill="both", expand=True, padx=14, pady=(18, 0))
+        wrap.pack(fill="both", expand=True, padx=PAD_PAGE, pady=(18, 0))
+        self._fit(scroll, wrap, pady=(18, 0))
         self._header(wrap, "Novo download", "Cole um link, analise e escolha formato, faixa de áudio e legendas.")
 
         # --- link
@@ -1638,7 +1703,8 @@ class App(ctk.CTk):
         row2 = ctk.CTkFrame(c, fg_color="transparent")
         row2.pack(fill="x", padx=16, pady=(0, 14))
         switch(row2, "É um link de playlist (ou vídeo dentro de uma)", self.v_playlist).pack(side="left")
-        btn(row2, "Vários links…", self._batch_dialog, "ghost", width=120, height=30).pack(side="right")
+        btn(row2, "Adicionar à fila", self._add_clicked, "soft", width=140, height=30).pack(side="right")
+        btn(row2, "Vários links…", self._batch_dialog, "ghost", width=96, height=30).pack(side="right", padx=(0, 6))
 
         # --- informações do vídeo
         c = card(wrap)
@@ -1663,7 +1729,7 @@ class App(ctk.CTk):
         c = card(wrap)
         c.pack(fill="x", pady=6)
         self.tabs = ctk.CTkTabview(
-            c, height=356, corner_radius=12, fg_color="transparent",
+            c, height=TAB_H_SEM_AUDIO, corner_radius=12, fg_color="transparent",
             segmented_button_selected_color=SEL, segmented_button_selected_hover_color=SEL_H,
             segmented_button_unselected_color=SOFT, segmented_button_unselected_hover_color=SOFT_H,
             text_color=TXT,
@@ -1705,19 +1771,27 @@ class App(ctk.CTk):
         lbl(tab, "MP4 fica em H.264/AAC (compatível com WhatsApp, TVs e celulares); MKV/WEBM mantêm o codec original.",
             muted=True, size=12).pack(anchor="w", pady=(0, 4))
 
-        lbl(tab, "Faixas de áudio (idiomas / dublagens)", bold=True).pack(anchor="w", pady=(6, 2))
-        row = ctk.CTkFrame(tab, fg_color="transparent")
+        # faixas de áudio: só aparecem quando há mais de uma para escolher (antes disso a tela fica limpa)
+        self.audio_box = ctk.CTkFrame(tab, fg_color="transparent")
+        self.audio_box.pack(fill="x")
+        lbl(self.audio_box, "Faixas de áudio (idiomas / dublagens)", bold=True).pack(anchor="w", pady=(6, 2))
+        row = ctk.CTkFrame(self.audio_box, fg_color="transparent")
         row.pack(fill="x")
         row.columnconfigure(0, weight=1)
         self.pl_audio = PickList(row, height=4, on_change=self._update_estimate)
         self.lists.append(self.pl_audio)
         self.pl_audio.grid(row=0, column=0, sticky="ew")
+        self.audio_note = lbl(row, "Faixa de áudio: a padrão de cada vídeo — use o idioma preferido ao lado.",
+                              muted=True, size=12, anchor="w", justify="left", wraplength=420)
+        self.audio_note.grid(row=0, column=0, sticky="w")
+        self.audio_note.grid_remove()
         side = ctk.CTkFrame(row, fg_color="transparent")
         side.grid(row=0, column=1, sticky="n", padx=(14, 0))
         ctk.CTkLabel(side, textvariable=self.v_audio_hint, text_color=MUTED, wraplength=320, justify="left", anchor="w",
                      font=font(12)).pack(anchor="w")
         lbl(side, "Ou digite o idioma preferido (ex.: pt, en, ja)", size=12, muted=True).pack(anchor="w", pady=(8, 2))
         entry(side, self.v_lang, width=140).pack(anchor="w")
+        self._show_audio_box(False)
 
     def _tab_subs(self, tab):
         row = ctk.CTkFrame(tab, fg_color="transparent")
@@ -1774,7 +1848,8 @@ class App(ctk.CTk):
     def _page_queue(self, parent):
         page = ctk.CTkFrame(parent, fg_color="transparent")
         wrap = ctk.CTkFrame(page, fg_color="transparent")
-        wrap.pack(fill="both", expand=True, padx=28, pady=(18, 0))
+        wrap.pack(fill="both", expand=True, padx=PAD_PAGE, pady=(18, 0))
+        self._fit(page, wrap, pady=(18, 0))
         self._header(wrap, "Fila de downloads", "Acompanhe cada item. Os que falharem podem ser tentados de novo.")
         bar = ctk.CTkFrame(wrap, fg_color="transparent")
         bar.pack(fill="x", pady=(0, 8))
@@ -1784,17 +1859,28 @@ class App(ctk.CTk):
         self.btn_cancel.pack(side="left", padx=8)
         self.btn_cancel.configure(state="disabled")
         btn(bar, "Limpar concluídos", self._clear_done, "soft", width=150).pack(side="left")
-        self.lbl_empty = lbl(wrap, "A fila está vazia. Adicione um link em “Novo download”.", muted=True)
-        self.lbl_empty.pack(pady=(10, 0))
+
+        # fila vazia vira um convite (com botão), não um aviso solto no meio da tela
+        self.empty_q = card(wrap)
+        empty_in = ctk.CTkFrame(self.empty_q, fg_color="transparent")
+        empty_in.pack(fill="x", padx=22, pady=20)
+        lbl(empty_in, "A fila está vazia", bold=True, size=16).pack(anchor="w")
+        self.lbl_empty = lbl(empty_in, "Adicione um link em “Novo download”.", muted=True)
+        self.lbl_empty.pack(anchor="w", pady=(4, 12))
+        btn(empty_in, "Novo download", lambda: self._show("download"), "primary", width=150).pack(anchor="w")
+        self.empty_q.pack(fill="x", pady=(6, 0))
+
         self.qframe = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
         self.qframe.pack(fill="both", expand=True)
+        self._update_queue_nav()
         return page
 
     # ------------------------------------------------------------ página: histórico
     def _page_history(self, parent):
         page = ctk.CTkFrame(parent, fg_color="transparent")
         wrap = ctk.CTkFrame(page, fg_color="transparent")
-        wrap.pack(fill="both", expand=True, padx=28, pady=(18, 0))
+        wrap.pack(fill="both", expand=True, padx=PAD_PAGE, pady=(18, 0))
+        self._fit(page, wrap, pady=(18, 0))
         self._header(wrap, "Histórico", "O que você já baixou. Fica salvo mesmo depois de fechar o programa.")
         bar = ctk.CTkFrame(wrap, fg_color="transparent")
         bar.pack(fill="x", pady=(0, 8))
@@ -1802,8 +1888,11 @@ class App(ctk.CTk):
         self.ent_hsearch.pack(side="left", fill="x", expand=True)
         btn(bar, "Limpar histórico", self._clear_history, "soft", width=150).pack(side="left", padx=(8, 0))
         self.v_hsearch.trace_add("write", lambda *_: self._render_history())
-        self.lbl_hempty = lbl(wrap, "", muted=True)
-        self.lbl_hempty.pack(pady=(10, 0))
+        self.empty_h = ctk.CTkFrame(wrap, fg_color="transparent")
+        self.empty_h.pack(pady=(10, 0))
+        self.lbl_hempty = lbl(self.empty_h, "", muted=True)
+        self.lbl_hempty.pack()
+        self.btn_hempty = btn(self.empty_h, "Novo download", lambda: self._show("download"), "soft", width=150)
         self.hframe = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
         self.hframe.pack(fill="both", expand=True)
         self.btn_hmore = btn(wrap, "Mostrar mais", self._history_more, "soft", width=180)
@@ -1826,10 +1915,13 @@ class App(ctk.CTk):
             self.lbl_hempty.configure(
                 text="Nada encontrado." if self.history else "Ainda não há downloads no histórico."
             )
+            if not self.btn_hempty.winfo_manager():
+                self.btn_hempty.pack(pady=(6, 0))
             self.btn_hmore.pack_forget()
             self.lbl_hmore.pack_forget()
             return
         self.lbl_hempty.configure(text="")
+        self.btn_hempty.pack_forget()
         self._history_more()
 
     def _history_more(self):
@@ -1974,7 +2066,8 @@ class App(ctk.CTk):
         scroll = ctk.CTkScrollableFrame(page, fg_color="transparent", corner_radius=0)
         scroll.pack(fill="both", expand=True)
         wrap = ctk.CTkFrame(scroll, fg_color="transparent")
-        wrap.pack(fill="both", expand=True, padx=14, pady=(18, 0))
+        wrap.pack(fill="both", expand=True, padx=PAD_PAGE, pady=(18, 0))
+        self._fit(scroll, wrap, pady=(18, 0))
         self._header(wrap, "Configurações", "Preferências gerais. Tudo é salvo automaticamente.")
 
         c = card(wrap)
@@ -2032,7 +2125,8 @@ class App(ctk.CTk):
     def _page_tools(self, parent):
         page = ctk.CTkFrame(parent, fg_color="transparent")
         wrap = ctk.CTkFrame(page, fg_color="transparent")
-        wrap.pack(fill="both", expand=True, padx=28, pady=(18, 0))
+        wrap.pack(fill="both", expand=True, padx=PAD_PAGE, pady=(18, 0))
+        self._fit(page, wrap, pady=(18, 0))
         self._header(wrap, "Ferramentas", "Componentes usados pelo yt-dlp para funcionar bem.")
         c = card(wrap)
         c.pack(fill="x", pady=6)
@@ -2105,7 +2199,8 @@ class App(ctk.CTk):
     def _page_log(self, parent):
         page = ctk.CTkFrame(parent, fg_color="transparent")
         wrap = ctk.CTkFrame(page, fg_color="transparent")
-        wrap.pack(fill="both", expand=True, padx=28, pady=(18, 22))
+        wrap.pack(fill="both", expand=True, padx=PAD_PAGE, pady=(18, 22))
+        self._fit(page, wrap, pady=(18, 22))
         self._header(wrap, "Registro", "Mensagens detalhadas do yt-dlp. Útil para entender erros.")
         bar = ctk.CTkFrame(wrap, fg_color="transparent")
         bar.pack(fill="x", pady=(0, 8))
@@ -2501,6 +2596,28 @@ class App(ctk.CTk):
         except Exception:  # noqa: BLE001
             self._thumb_clear()
 
+    def _show_audio_box(self, show, with_list=True):
+        """A lista de faixas só aparece quando há escolha (mais de uma); a aba acompanha a altura.
+
+        Em playlists não há faixas para listar, mas o campo de idioma preferido continua útil,
+        então o cartão aparece com uma nota no lugar da lista."""
+        if not getattr(self, "audio_box", None):
+            return
+        if not show:
+            self.audio_box.pack_forget()
+            self.tabs.configure(height=TAB_H_SEM_AUDIO)
+            return
+        if not self.audio_box.winfo_manager():
+            self.audio_box.pack(fill="x")
+        if with_list:
+            self.audio_note.grid_remove()
+            self.pl_audio.grid()
+            self.tabs.configure(height=TAB_H_AUDIO)
+        else:
+            self.pl_audio.grid_remove()
+            self.audio_note.grid()
+            self.tabs.configure(height=TAB_H_AUDIO)
+
     def _on_info(self, url, info, attempt=None):
         if attempt is not None and attempt != self.analyze_try:
             return  # resposta de uma análise antiga: a atual ainda está valendo
@@ -2523,8 +2640,10 @@ class App(ctk.CTk):
 
         if info.get("_type") == "playlist":
             self._fill_playlist(info)
+            self._show_audio_box(True, with_list=False)
         else:
             self._fill_single(info)
+            self._show_audio_box(len(self.audio_langs) >= 2)
         self.analyzing = False
 
     def _fill_single(self, info):
@@ -2593,7 +2712,7 @@ class App(ctk.CTk):
         self.v_plrange.set("")
         self.pl_items.select_all()
         self._pl_count()
-        self.v_audio_hint.set("Playlist: use o campo de idioma preferido abaixo (vale para todos os vídeos).")
+        self.v_audio_hint.set("Playlist: use o campo de idioma preferido ao lado (vale para todos os vídeos).")
         self.lbl_title.configure(text=short("Playlist: " + (info.get("title") or "(sem título)"), 140))
         self.lbl_meta.configure(text=f"{len(self.pl_index)} itens  ·  escolha quais baixar na aba “Playlist e trecho”")
         self.lbl_stats.configure(text="")
@@ -2797,7 +2916,16 @@ class App(ctk.CTk):
     def _update_queue_nav(self):
         n = len(self.order)
         self.nav["queue"].configure(text=f"Fila  ({n})" if n else "Fila")
-        self.lbl_empty.configure(text="" if n else "A fila está vazia. Adicione um link em “Novo download”.")
+        empty = getattr(self, "empty_q", None)
+        if empty is None:
+            return
+        if n:
+            empty.pack_forget()
+            if not self.qframe.winfo_manager():
+                self.qframe.pack(fill="both", expand=True)
+        else:
+            empty.pack(fill="x", pady=(6, 0))
+            self.qframe.pack_forget()
 
     def _add_clicked(self):
         url = self._url()
@@ -2849,6 +2977,7 @@ class App(ctk.CTk):
             self.run_ids = set(waiting)
         self.cancel.clear()
         self.running = True
+        self._set_total_active(True)
         self.cur_speed = 0
         self.last_summary = None
         self.btn_start.configure(state="disabled")
@@ -3216,6 +3345,7 @@ class App(ctk.CTk):
 
     def _on_fim(self, ok, failed):
         self.running = False
+        self._set_total_active(False)
         self.btn_start.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
         self.dirty_total = True

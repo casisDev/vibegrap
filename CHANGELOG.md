@@ -2,6 +2,15 @@
 
 <!-- Ao publicar, crie a tag vX.Y.Z com o mesmo número desta primeira seção (veja CONTRIBUTING.md → Publicar uma versão). -->
 
+## [2.3.0]
+
+- **Tela mais limpa:** o painel de progresso agora só aparece em **Novo download** e **Fila**, e fica compacto (só a linha de status) quando nada está sendo baixado.
+- **Faixas de áudio só quando importam:** a lista só aparece se o vídeo tiver mais de uma faixa. Em playlists o cartão mostra só o idioma preferido, sem uma lista vazia.
+- **“Adicionar à fila” foi para o cartão do link**, junto de “Vários links…”. O rodapé ficou com o essencial: pasta de destino e **Baixar agora**.
+- **Barra lateral mais discreta:** logo menor e uma barrinha vermelha marcando a aba aberta.
+- **Conteúdo centralizado com largura máxima:** em monitores grandes as telas não esticam mais de ponta a ponta.
+- **Fila e histórico vazios viram um convite**, com botão **Novo download**, em vez de um aviso solto no meio da tela.
+
 ## [2.2.4]
 
 - **Ajuda com cookies dentro do programa:** em Configurações, o aviso embaixo de “Cookies do navegador” agora diz na hora se o navegador escolhido deixa o yt-dlp ler os cookies (Firefox sim; Chrome, Edge e Brave novos são protegidos por DPAPI) e o que fazer em cada caso.

@@ -227,6 +227,18 @@ def txt(widget):
     return widget.cget("text")
 
 
+def all_texts(widget):
+    """Todos os textos de uma árvore de widgets (para conferir o que está em cada cartão)."""
+    out = []
+    for child in widget.winfo_children():
+        try:
+            out.append(str(child.cget("text")))
+        except Exception:  # noqa: BLE001 - widgets sem "text" (quadros, listas…)
+            pass
+        out += all_texts(child)
+    return out
+
+
 check("UI: 6 páginas", set(app.pages) == {"download", "queue", "history", "settings", "tools", "log"}, list(app.pages))
 check("UI: janela cabe na tela", app.winfo_width() <= app.winfo_screenwidth() + 5)
 check("UI: na abertura só o essencial é montado", app.page_ready == {"download", "queue"}, sorted(app.page_ready))
@@ -244,6 +256,28 @@ pump(0.05)
 check("UI: as abas fechadas saem da tela (não são redesenhadas)",
       [k for k, p in app.pages.items() if p.winfo_ismapped()] == ["download"],
       [k for k, p in app.pages.items() if p.winfo_ismapped()])
+
+# ------------------------------------------------------------ layout (etapa A)
+check("UI: indicador acompanha a aba aberta",
+      app.nav_ind["download"].cget("fg_color") == g.ACCENT and app.nav_ind["queue"].cget("fg_color") == "transparent",
+      (app.nav_ind["download"].cget("fg_color"), app.nav_ind["queue"].cget("fg_color")))
+app._show("queue")
+pump(0.05)
+check("UI: fila vazia é um convite com botão", app.empty_q.winfo_ismapped() and not app.qframe.winfo_ismapped())
+check("UI: sem download o painel fica compacto (só a linha de status)",
+      app.total_card.winfo_ismapped() and not app.bar_total.winfo_ismapped()
+      and not app.total_stats.winfo_ismapped() and not app.lbl_pct.winfo_ismapped())
+app._show("settings")
+pump(0.05)
+check("UI: painel de progresso some fora de download/fila", not app.total_card.winfo_ismapped())
+app._show("download")
+pump(0.05)
+check("UI: painel de progresso volta na tela de download", app.total_card.winfo_ismapped())
+footer = app.pages["download"].winfo_children()[0]
+check("UI: rodapé fica só com destino e “Baixar agora”",
+      "Adicionar à fila" not in all_texts(footer) and "Baixar agora" in all_texts(footer), all_texts(footer))
+check("UI: “Adicionar à fila” foi para o cartão do link",
+      "Adicionar à fila" in all_texts(app.pages["download"]))
 
 INFO = {
     "_type": "video", "id": "x", "title": "Vídeo de teste", "uploader": "Canal", "duration": 125,
@@ -264,6 +298,18 @@ check("UI: tamanho estimado exibido", "~294,7 MB" in txt(app.lbl_stats), txt(app
 app.pl_audio.lb.select_set(1)
 app._update_estimate()
 check("UI: estimativa muda com a faixa", "Tamanho estimado" in txt(app.lbl_stats), txt(app.lbl_stats))
+
+# faixas de áudio: só aparecem quando há mais de uma para escolher
+check("UI: faixas de áudio aparecem quando há escolha",
+      app.audio_box.winfo_ismapped() and app.pl_audio.winfo_ismapped() and app.tabs.cget("height") == g.TAB_H_AUDIO,
+      (app.audio_box.winfo_ismapped(), app.tabs.cget("height")))
+app._on_info(URL, dict(INFO, formats=[FORMATS[0], FORMATS[1]]))
+pump(0.1)
+check("UI: uma única faixa dispensa a lista (aba mais baixa)",
+      not app.audio_box.winfo_ismapped() and app.tabs.cget("height") == g.TAB_H_SEM_AUDIO,
+      (app.audio_box.winfo_ismapped(), app.tabs.cget("height")))
+app._on_info(URL, INFO)
+pump(0.1)
 
 # miniatura
 from PIL import Image  # noqa: E402
@@ -320,6 +366,17 @@ set_url(PURL)
 app._on_info(PURL, PL)
 check("UI: playlist listada", app.pl_items.size() == 3 and app.pl_index == [1, 3, 4], app.pl_items.get_all())
 check("UI: playlist vem toda selecionada", len(app.pl_items.selected()) == 3)
+check("UI: playlist abre a aba “Playlist e trecho”", app.tabs.get() == "Playlist e trecho", app.tabs.get())
+pump(0.15)  # o CTkTabview esquece as outras abas 100 ms depois do set(): espere antes de trocar
+app.tabs.set("Formato e áudio")
+pump(0.2)
+check("UI: playlist mantém o cartão de idioma, sem lista de faixas",
+      app.audio_box.winfo_ismapped() and app.audio_note.winfo_ismapped() and not app.pl_audio.winfo_ismapped(),
+      (app.audio_box.winfo_ismapped(), app.audio_note.winfo_ismapped(), app.pl_audio.winfo_ismapped()))
+app.tabs.set("Playlist e trecho")
+pump(0.15)
+app.tabs.set("Playlist e trecho")
+pump(0.1)
 app.pl_items.select_none()
 app.pl_items.lb.select_set(0)
 app.pl_items.lb.select_set(2)
@@ -1386,6 +1443,8 @@ app.history = []
 app._show("history")
 app._render_history()
 check("histórico: página vazia mostra aviso", "Ainda não" in app.lbl_hempty.cget("text"), app.lbl_hempty.cget("text"))
+pump(0.05)
+check("histórico: página vazia oferece um botão de novo download", app.btn_hempty.winfo_ismapped())
 fake_item = {"url": "https://x/9", "title": "[Playlist] Meu Mix", "done": 5_000_000, "opts": {"paths": {"home": TMP}}}
 app._record_history(fake_item, "Concluído")
 app._record_history(dict(fake_item, url="https://x/10", title="Vídeo com problema"), "Erro")

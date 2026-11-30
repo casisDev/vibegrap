@@ -48,7 +48,7 @@ Interface gráfica moderna, em português, para o [yt-dlp](https://github.com/yt
 2. Escolha a qualidade, a faixa de áudio, as legendas e, em playlists, marque os itens.
 3. Clique em **Baixar agora** ou **Adicionar à fila** e acompanhe na aba **Fila**.
 
-Os downloads vão para a pasta escolhida no topo da tela. O **Histórico** guarda o que já foi baixado, com botão para abrir a pasta de cada item.
+Os downloads vão para a pasta escolhida no rodapé da tela de download. O **Histórico** guarda o que já foi baixado, com botão para abrir a pasta de cada item.
 
 ## Capturas de tela
 
