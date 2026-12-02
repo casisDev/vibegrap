@@ -41,6 +41,7 @@ Interface gráfica moderna, em português, para o [yt-dlp](https://github.com/yt
 - Aba **Ferramentas** para baixar/atualizar ffmpeg, Deno e yt-dlp (conferido por hash)
 - Aba **Registro** com as mensagens detalhadas do yt-dlp
 - **Botão de atualização:** avisa quando há versão nova e instala com um clique
+- **Desligar ou suspender ao terminar:** escolha em Configurações o que fazer quando a fila acabar, com 60 segundos para cancelar antes
 
 ## Como usar
 

@@ -1558,6 +1558,59 @@ app.cancel.clear()
 app._toast, app._should_notify = real_toast, real_should
 check("aviso: padrão ligado e salvo nas configurações", g.DEFAULT_CFG["notify"] is True and "notify" in g.DEFAULT_CFG)
 
+# ------------------------------------------------------------ desligar/suspender ao terminar
+check("desligar: padrão é não fazer nada",
+      g.DEFAULT_CFG["on_finish"] == "Não fazer nada" and app.v_onfinish.get() == "Não fazer nada",
+      (g.DEFAULT_CFG["on_finish"], app.v_onfinish.get()))
+
+power_calls = []
+real_power = g.power_off
+real_iswin = g.IS_WIN
+g.IS_WIN = False
+check("desligar: fora do Windows avisa em vez de tentar",
+      g.power_off("shutdown") == "Esta opção só funciona no Windows.")
+g.IS_WIN = real_iswin
+g.power_off = lambda kind: power_calls.append(kind) or ""  # nunca desliga a máquina de verdade nos testes
+app.cancel.clear()
+app._on_fim(1, 0)
+pump(0.1)
+check("desligar: desligado nas configurações, nada acontece", app.power_win is None)
+
+app.v_onfinish.set("Desligar o computador")
+app._on_fim(1, 0)
+pump(0.1)
+check("desligar: contagem regressiva aparece ao terminar",
+      app.power_win is not None and app.power_win.winfo_exists()
+      and app.power_left == g.POWER_DELAY and app.power_num.cget("text") == str(g.POWER_DELAY),
+      (bool(app.power_win), app.power_left))
+app._cancel_power_off()
+check("desligar: cancelar fecha a contagem e nada acontece",
+      app.power_win is None and app.power_after is None and not power_calls)
+
+app._arm_power_off("shutdown")
+pump(0.1)
+app.power_left = 1
+app._power_tick()
+check("desligar: ao zerar a contagem, desliga", power_calls == ["shutdown"] and app.power_win is None, power_calls)
+
+power_calls.clear()
+app._arm_power_off("sleep")
+pump(0.1)
+app.power_left = 1
+app._power_tick()
+check("desligar: a opção suspender é respeitada", power_calls == ["sleep"], power_calls)
+
+app.v_onfinish.set("Desligar o computador")
+app._on_fim(0, 2)
+check("desligar: se nada baixou (tudo com erro), não desliga", app.power_win is None)
+
+app.v_onfinish.set("Suspender")
+app._save_cfg()
+check("desligar: preferência salva nas configurações", g.load_settings()["on_finish"] == "Suspender")
+app.v_onfinish.set("Não fazer nada")
+app._save_cfg()
+g.power_off = real_power
+
 # ------------------------------------------------------------ miniatura e análise (regressão: imagem morta)
 from PIL import Image as _PILImage  # noqa: E402
 

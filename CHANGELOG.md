@@ -2,6 +2,10 @@
 
 <!-- Ao publicar, crie a tag vX.Y.Z com o mesmo número desta primeira seção (veja CONTRIBUTING.md → Publicar uma versão). -->
 
+## [2.4.0]
+
+- **Desligar ou suspender ao terminar:** em Configurações, escolha o que fazer quando a fila acabar. Antes de desligar aparece uma contagem de 60 segundos com **Cancelar**; começar outra fila também cancela. Só age se pelo menos um download terminou bem.
+
 ## [2.3.0]
 
 - **Tela mais limpa:** o painel de progresso agora só aparece em **Novo download** e **Fila**, e fica compacto (só a linha de status) quando nada está sendo baixado.

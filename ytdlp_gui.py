@@ -12,6 +12,7 @@ Executar como script:  python ytdlp_gui.py
 Instalador (Windows):  veja o README.md
 """
 
+import ctypes
 import io
 import json
 import os
@@ -221,7 +222,13 @@ DEFAULT_CFG = {
     "auto_update": True,
     "auto_ytdlp": True,
     "notify": True,
+    "on_finish": "Não fazer nada",
 }
+
+# o que fazer quando a fila termina (o valor fica no JSON como o rótulo, igual ao tema)
+ON_FINISH = ("Não fazer nada", "Desligar o computador", "Suspender")
+POWER_ACTIONS = {"Desligar o computador": "shutdown", "Suspender": "sleep"}
+POWER_DELAY = 60  # segundos para cancelar antes de desligar/suspender
 
 # ---------------------------------------------------------------- paleta (claro, escuro)
 # Vermelho, branco e preto (as cores do próprio yt-dlp). Para mudar o visual, mexa só aqui.
@@ -1062,6 +1069,24 @@ def open_folder(path):
         messagebox.showerror("Erro", str(exc))
 
 
+def power_off(kind):
+    """Desliga ou suspende o computador. Devolve "" se deu certo, ou a mensagem de erro."""
+    if not IS_WIN:
+        return "Esta opção só funciona no Windows."
+    try:
+        if kind == "shutdown":
+            subprocess.run(
+                ["shutdown", "/s", "/t", "0"],
+                check=False, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        elif ctypes.windll.powrprof.SetSuspendState(0, 1, 0) == 0:
+            return "O Windows não aceitou o pedido de suspender."
+        return ""
+    except Exception as exc:  # noqa: BLE001
+        return str(exc)
+
+
 class Cancelado(Exception):
     pass
 
@@ -1371,6 +1396,10 @@ class App(ctk.CTk):
         self.update_info = None
         self.upd_win = None
         self.toast_win = None
+        self.power_win = None        # janela de contagem regressiva antes de desligar/suspender
+        self.power_after = None
+        self.power_kind = None
+        self.power_left = 0
         self.history = load_history()
         self.hist_dirty = True       # a lista só é redesenhada quando a aba Histórico está aberta
         self.hist_rows = []          # itens do filtro atual
@@ -1442,6 +1471,7 @@ class App(ctk.CTk):
         self.v_autoupdate = tk.BooleanVar(value=c["auto_update"])
         self.v_auto_ytdlp = tk.BooleanVar(value=c["auto_ytdlp"])
         self.v_notify = tk.BooleanVar(value=c["notify"])
+        self.v_onfinish = tk.StringVar(value=c["on_finish"] if c["on_finish"] in ON_FINISH else ON_FINISH[0])
         self.v_hsearch = tk.StringVar()
         self.v_status = tk.StringVar(value="Pronto.")
         self.v_audio_hint = tk.StringVar(value="Analise um link para listar as faixas de áudio disponíveis.")
@@ -2048,6 +2078,94 @@ class App(ctk.CTk):
         except Exception:  # noqa: BLE001
             pass
 
+    # ------------------------------------------------------------ desligar/suspender ao terminar
+    def _arm_power_off(self, kind):
+        """Contagem regressiva antes de desligar/suspender: sem cancelar, a ação acontece no fim."""
+        if self.power_win is not None and self.power_win.winfo_exists():
+            return
+        self.power_kind = kind
+        self.power_left = POWER_DELAY
+        verbo = "desligado" if kind == "shutdown" else "suspenso"
+        win = self.power_win = ctk.CTkToplevel(self, fg_color=BG)
+        win.title("Desligar ao terminar")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        box = card(win)
+        box.pack(fill="both", expand=True, padx=16, pady=16)
+        lbl(box, "Downloads concluídos", bold=True, size=16).pack(anchor="w", padx=18, pady=(16, 2))
+        self.power_num = lbl(box, str(POWER_DELAY), bold=True, size=36)
+        self.power_num.pack(anchor="w", padx=18)
+        lbl(box, f"O computador será {verbo} quando a contagem chegar a zero.\n"
+                 "Clique em Cancelar para continuar ligado.",
+            muted=True, size=12, justify="left", anchor="w", wraplength=340).pack(anchor="w", padx=18, pady=(2, 0))
+        rowb = ctk.CTkFrame(box, fg_color="transparent")
+        rowb.pack(fill="x", padx=18, pady=(12, 16))
+        btn(rowb, "Cancelar", self._cancel_power_off, "soft", width=120).pack(side="left")
+        btn(rowb, "Desligar agora" if kind == "shutdown" else "Suspender agora",
+            self._do_power_off, "primary", width=150).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", self._cancel_power_off)
+        win.update_idletasks()
+        w, h = max(win.winfo_reqwidth(), 380), win.winfo_reqheight()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        if self.state() == "normal":  # janela minimizada fica em -32000: nesse caso, centralize na tela
+            x = self.winfo_rootx() + (self.winfo_width() - w) // 2
+            y = self.winfo_rooty() + (self.winfo_height() - h) // 3
+        else:
+            x, y = (sw - w) // 2, (sh - h) // 3
+        x = min(max(0, x), max(0, sw - w))
+        y = min(max(0, y), max(0, sh - h))
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.deiconify()
+        win.lift()
+        try:
+            win.focus_force()
+        except Exception:  # noqa: BLE001
+            pass
+        self.power_after = self.after(1000, self._power_tick)
+
+    def _power_tick(self):
+        self.power_after = None
+        if self.power_win is None or not self.power_win.winfo_exists():
+            return
+        self.power_left -= 1
+        self.power_num.configure(text=str(max(0, self.power_left)))
+        if self.power_left <= 0:
+            self._do_power_off()
+        else:
+            self.power_after = self.after(1000, self._power_tick)
+
+    def _close_power_win(self):
+        if self.power_after is not None:
+            try:
+                self.after_cancel(self.power_after)
+            except Exception:  # noqa: BLE001
+                pass
+            self.power_after = None
+        if self.power_win is not None:
+            try:
+                if self.power_win.winfo_exists():
+                    self.power_win.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            self.power_win = None
+
+    def _cancel_power_off(self, quiet=False):
+        kind = self.power_kind
+        self._close_power_win()
+        if not quiet and kind:
+            verbo = "desligado" if kind == "shutdown" else "suspenso"
+            self.v_status.set(f"Cancelado: o computador não será {verbo}.")
+
+    def _do_power_off(self):
+        kind = self.power_kind or "shutdown"
+        self._close_power_win()
+        err = power_off(kind)
+        if err:
+            self.v_status.set("Não foi possível concluir a ação.")
+            messagebox.showerror("Desligar ao terminar", "Não foi possível concluir a ação.\n\n" + err)
+        else:
+            self.v_status.set("Desligando o computador…" if kind == "shutdown" else "Suspendendo o computador…")
+
     # ------------------------------------------------------------ atualização automática do yt-dlp
     def _startup_ytdlp_check(self):
         if self.v_auto_ytdlp.get() and FROZEN:
@@ -2135,6 +2253,16 @@ class App(ctk.CTk):
         switch(s, "Verificar se há versão nova do programa ao abrir", self.v_autoupdate).pack(anchor="w", pady=5)
         switch(s, "Manter o yt-dlp atualizado sozinho (confere o hash oficial)", self.v_auto_ytdlp).pack(anchor="w", pady=5)
         switch(s, "Avisar quando os downloads terminarem (com o programa em segundo plano)", self.v_notify).pack(anchor="w", pady=5)
+
+        # --- ao terminar a fila
+        c = card(wrap)
+        c.pack(fill="x", pady=6)
+        s = ctk.CTkFrame(c, fg_color="transparent")
+        s.pack(fill="x", padx=18, pady=16)
+        lbl(s, "Ao terminar os downloads", bold=True).pack(anchor="w")
+        lbl(s, "Vale para a fila inteira. Antes de desligar ou suspender, há 60 segundos para cancelar.",
+            muted=True, size=12).pack(anchor="w", pady=(2, 8))
+        menu(s, self.v_onfinish, list(ON_FINISH), width=230).pack(anchor="w")
         return page
 
     # ------------------------------------------------------------ página: ferramentas
@@ -2476,7 +2604,7 @@ class App(ctk.CTk):
             playlist_folder=self.v_plfolder.get(), browser=self.v_browser.get(), cookiefile=self.v_cookiefile.get(),
             proxy=self.v_proxy.get(), limit=self.v_limit.get(), meta=self.v_meta.get(), thumb=self.v_thumb.get(),
             overwrite=self.v_overwrite.get(), theme=self.v_theme.get(), auto_update=self.v_autoupdate.get(),
-            auto_ytdlp=self.v_auto_ytdlp.get(), notify=self.v_notify.get(),
+            auto_ytdlp=self.v_auto_ytdlp.get(), notify=self.v_notify.get(), on_finish=self.v_onfinish.get(),
         )
         save_settings(self.cfg)
 
@@ -2485,6 +2613,7 @@ class App(ctk.CTk):
             if not messagebox.askyesno("Sair", "Há downloads em andamento. Cancelar e sair?"):
                 return
             self.cancel.set()
+        self._cancel_power_off(quiet=True)  # sair do programa cancela um desligamento agendado
         self._save_cfg()
         self.destroy()
 
@@ -2994,6 +3123,7 @@ class App(ctk.CTk):
                 return
             self.run_ids = set(waiting)
         self.cancel.clear()
+        self._cancel_power_off(quiet=True)  # começou outra fila: não desligue o PC no meio dela
         self.running = True
         self._set_total_active(True)
         self.cur_speed = 0
@@ -3380,6 +3510,9 @@ class App(ctk.CTk):
                         "Downloads terminados" if not failed else "Downloads terminaram com erros",
                         f"{ok} com sucesso, {failed} com erro  ·  {fmt_size(done_b)} baixados",
                     )
+        kind = POWER_ACTIONS.get(self.v_onfinish.get())
+        if kind and ok and not self.cancel.is_set():
+            self._arm_power_off(kind)
         self._stat("speed", "—")
         self._stat("eta", "—")
 
