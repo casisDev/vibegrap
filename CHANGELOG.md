@@ -2,6 +2,11 @@
 
 <!-- Ao publicar, crie a tag vX.Y.Z com o mesmo número desta primeira seção (veja CONTRIBUTING.md → Publicar uma versão). -->
 
+## [2.5.0]
+
+- **Cancelar agora interrompe de verdade:** o pedido é tratado pelo yt-dlp como cancelamento (não vira erro de rede nem nova tentativa), vale também durante a junção/conversão e o botão mostra "Cancelando…" na hora.
+- **O ✕ do cartão também interrompe:** clicar no X de um item que está baixando para só aquele item — a fila segue para os próximos — e o cartão sai assim que ele para.
+
 ## [2.4.0]
 
 - **Desligar ou suspender ao terminar:** em Configurações, escolha o que fazer quando a fila acabar. Antes de desligar aparece uma contagem de 60 segundos com **Cancelar**; começar outra fila também cancela. Só age se pelo menos um download terminou bem.

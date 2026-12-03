@@ -494,15 +494,60 @@ app._refresh_total()
 check("total: item sem tamanho conhecido -> só 'baixados'", "baixados" in txt(app.stat["bytes"]), txt(app.stat["bytes"]))
 check("total: 1 de 2 itens", txt(app.stat["items"]) == "1 de 2", txt(app.stat["items"]))
 app.running = False
-# um item em andamento não pode ser removido (o botão ✕ é bloqueado)
+# o ✕ também interrompe um item em andamento (antes o botão ficava desabilitado e não fazia nada)
 busy = app.order[0]
 app.items[busy]["status"] = "Baixando"
 app._remove_item(busy)
-check("fila: item em andamento não é removido", busy in app.items)
+check("fila: ✕ num item em andamento pede para parar",
+      busy in app.items and busy in app.skip and txt(app.items[busy]["row"].lbl_state) == "Cancelando…",
+      (busy in app.items, busy in app.skip, txt(app.items[busy]["row"].lbl_state)))
+app._on_state(busy, "Cancelado", None)
+check("fila: quando o item para, o cartão sai e conta como interrompido",
+      busy not in app.items and busy not in app.order and app.stopped == 1 and not app.skip)
+app.stopped = 0
 for iid in list(app.order):
     app.items[iid]["status"] = "Aguardando"
     app._remove_item(iid)
 check("fila: remover tudo", not app.items and app.nav["queue"].cget("text") == "Fila")
+
+# ------------------------------------------------------------ cancelar de verdade
+check("cancelar: o yt-dlp reconhece como cancelamento (não como erro de rede)",
+      issubclass(g.Cancelado, g.yt_dlp.utils.DownloadCancelled))
+itx = {"url": "ux", "title": "ux", "desc": "d", "opts": {}, "playlist": False, "est": None}
+ix = app._add_item(itx)
+app.skip.add(ix)
+try:
+    app._make_hook(ix)({"status": "downloading"})
+    hook_raised = False
+except g.Cancelado:
+    hook_raised = True
+check("cancelar: o progresso interrompe o item marcado", hook_raised)
+try:
+    app._make_pp_hook(ix)({"status": "finished", "postprocessor": "Merger"})
+    pp_raised = False
+except g.Cancelado:
+    pp_raised = True
+check("cancelar: junção/conversão também respeita o cancelamento", pp_raised)
+app.skip.clear()
+app._remove_item(ix)
+check("cancelar: item de teste removido", ix not in app.items)
+
+itc = {"url": "uc", "title": "uc", "desc": "d", "opts": {}, "playlist": False, "est": None}
+ic = app._add_item(itc)
+itc["status"] = "Baixando"
+app.run_ids = {ic}
+app.stopped = 0
+app.cancel.clear()
+app._cancel()
+check("cancelar: o botão avisa e trava na hora",
+      app.btn_cancel.cget("text") == "Cancelando…" and app.btn_cancel.cget("state") == "disabled",
+      (app.btn_cancel.cget("text"), app.btn_cancel.cget("state")))
+check("cancelar: o cartão do item atual mostra “Cancelando…”", txt(itc["row"].lbl_state) == "Cancelando…")
+app._on_fim(0, 0)
+check("cancelar: no fim o botão volta a “Cancelar”", app.btn_cancel.cget("text") == "Cancelar")
+app.cancel.clear()
+itc["status"] = "Cancelado"
+app._remove_item(ic)
 
 # o cartão só é redesenhado quando o valor muda de verdade
 row = g.QueueRow(app.qframe, "T", "d", on_remove=lambda: None)

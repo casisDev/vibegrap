@@ -1087,8 +1087,11 @@ def power_off(kind):
         return str(exc)
 
 
-class Cancelado(Exception):
-    pass
+class Cancelado(yt_dlp.utils.DownloadCancelled):
+    """Cancelamento pedido pelo usuário.
+
+    Herda de DownloadCancelled porque o yt-dlp trata essa exceção de forma especial:
+    interrompe na hora, em vez de tratá-la como erro de rede e tentar de novo."""
 
 
 class CompatMP4PP(yt_dlp.postprocessor.PostProcessor):
@@ -1385,6 +1388,8 @@ class App(ctk.CTk):
         self.analyze_try = 0         # identifica a análise atual (respostas antigas são ignoradas)
         self.lists = []
         self.run_ids = set()
+        self.skip = set()            # itens que o usuário mandou parar pelo X do cartão
+        self.stopped = 0             # quantos foram interrompidos assim nesta rodada
         self.running = False
         self.cur_speed = 0
         self.last_summary = None
@@ -3092,15 +3097,32 @@ class App(ctk.CTk):
             self._show("queue")
             self._start_queue()
 
+    def _drop_item_locked(self, iid):
+        """Tira o item da fila (o chamador segura self.lock). Devolve o item removido."""
+        item = self.items.pop(iid, None)
+        if iid in self.order:
+            self.order.remove(iid)
+        self.run_ids.discard(iid)
+        self.skip.discard(iid)
+        return item
+
     def _remove_item(self, iid):
         with self.lock:
             item = self.items.get(iid)
-            if not item or item["status"] == "Baixando":
+            if not item:
                 return
-            self.items.pop(iid, None)
-            if iid in self.order:
-                self.order.remove(iid)
-            self.run_ids.discard(iid)
+            if item["status"] == "Baixando":
+                # baixando: pede para o worker interromper; o cartão sai quando ele parar
+                self.skip.add(iid)
+                item["live"] = "Cancelando…"
+                row = item.get("row")
+                if row is not None:
+                    try:
+                        row.set_state("Cancelando…", MUTED)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+            self._drop_item_locked(iid)
         item["row"].destroy()
         self._update_queue_nav()
 
@@ -3123,13 +3145,15 @@ class App(ctk.CTk):
                 return
             self.run_ids = set(waiting)
         self.cancel.clear()
+        self.skip.clear()
+        self.stopped = 0
         self._cancel_power_off(quiet=True)  # começou outra fila: não desligue o PC no meio dela
         self.running = True
         self._set_total_active(True)
         self.cur_speed = 0
         self.last_summary = None
         self.btn_start.configure(state="disabled")
-        self.btn_cancel.configure(state="normal")
+        self.btn_cancel.configure(state="normal", text="Cancelar")
         self.stat_text["pct_val"] = 0.0
         self.bar_total.set(0)
         self.lbl_pct.configure(text="0%")
@@ -3146,11 +3170,22 @@ class App(ctk.CTk):
         row.set_size(f"~{fmt_size(est)}" if est else "")
 
     def _cancel(self):
+        if self.cancel.is_set():
+            return
         self.cancel.set()
         self.v_status.set("Cancelando…")
+        self.btn_cancel.configure(state="disabled", text="Cancelando…")
+        for iid in list(self.order):  # o cartão do item atual mostra na hora que parou de baixar
+            it = self.items.get(iid)
+            if it and it["status"] == "Baixando":
+                it["live"] = "Cancelando…"
+                try:
+                    it["row"].set_state("Cancelando…", MUTED)
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ------------------------------------------------------------ download (thread)
-    def _download(self, item, opts):
+    def _download(self, item, opts, stop=None):
         """Baixa um item. Se o Facebook recusar o acesso, tenta de novo se passando por
         navegador (é o que costuma resolver lá; veja o issue 17906 do yt-dlp)."""
         target = impersonate_target()
@@ -3159,7 +3194,9 @@ class App(ctk.CTk):
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     if item.get("compat"):
-                        ydl.add_post_processor(CompatMP4PP(ydl, should_stop=self.cancel.is_set), when="after_move")
+                        ydl.add_post_processor(
+                            CompatMP4PP(ydl, should_stop=stop or self.cancel.is_set), when="after_move"
+                        )
                     return ydl.download([item["url"]])
             except Cancelado:
                 raise
@@ -3191,7 +3228,9 @@ class App(ctk.CTk):
             self.q.put(("log", f"\n=== {item['title']}"))
             error = ""
             try:
-                code = self._download(item, opts)
+                code = self._download(item, opts, stop=lambda: self._stop_requested(iid))
+                if self._stop_requested(iid):  # cancelaram durante a junção/conversão: não é "concluído"
+                    raise Cancelado()
                 if code:
                     item["status"] = "Concluído com avisos" if item.get("playlist") else "Erro"
                     error = "O yt-dlp terminou com erro. Veja o Registro para os detalhes."
@@ -3217,9 +3256,12 @@ class App(ctk.CTk):
             self.q.put(("state", iid, item["status"], error))
         self.q.put(("fim", ok, failed))
 
+    def _stop_requested(self, iid):
+        return self.cancel.is_set() or iid in self.skip
+
     def _make_hook(self, iid):
         def hook(d):
-            if self.cancel.is_set():
+            if self._stop_requested(iid):
                 raise Cancelado()
             status = d.get("status")
             info = d.get("info_dict") or {}
@@ -3244,7 +3286,8 @@ class App(ctk.CTk):
 
     def _make_pp_hook(self, iid):
         def hook(d):
-            if self.cancel.is_set() and d.get("status") == "started":
+            # confere em qualquer etapa: cancelar durante a junção/conversão não pode terminar em "Concluído"
+            if self._stop_requested(iid):
                 raise Cancelado()
             if d.get("status") == "started":
                 self.q.put(("pp", iid, str(d.get("postprocessor"))))
@@ -3309,7 +3352,9 @@ class App(ctk.CTk):
         elif it["done"]:
             row.set_size(fmt_size(it["done"]))
         status = it["status"]
-        if status == "Baixando":
+        if status == "Baixando" and self._stop_requested(iid):
+            row.set_state("Cancelando…", MUTED)
+        elif status == "Baixando":
             row.set_state(it.get("live") or "Baixando…", ACCENT)
         elif status in ("Concluído", "Concluído com avisos"):
             row.set_state(status, DONE)
@@ -3320,11 +3365,20 @@ class App(ctk.CTk):
             row.set_state("Cancelado")
         else:
             row.set_state("Aguardando")
-        row.btn_x.configure(state="disabled" if status == "Baixando" else "normal")
+        row.btn_x.configure(state="normal")  # o X também interrompe um item que está baixando
 
     def _on_state(self, iid, status, extra):
         it = self.items.get(iid)
         if not it:
+            return
+        if status == "Cancelado" and iid in self.skip:
+            # o usuário tirou este item pelo X enquanto baixava: agora que parou, o cartão sai
+            with self.lock:
+                gone = self._drop_item_locked(iid)
+            self.stopped += 1
+            if gone and gone.get("row") is not None:
+                gone["row"].destroy()
+            self._update_queue_nav()
             return
         it["status"] = status
         if status in ("Concluído", "Concluído com avisos"):
@@ -3495,14 +3549,17 @@ class App(ctk.CTk):
         self.running = False
         self._set_total_active(False)
         self.btn_start.configure(state="normal")
-        self.btn_cancel.configure(state="disabled")
+        self.btn_cancel.configure(state="disabled", text="Cancelar")
         self.dirty_total = True
         self._flush_ui()
         done_b = sum(self.items[i]["done"] for i in self.run_ids if i in self.items)
         if self.cancel.is_set():
             self.v_status.set("Cancelado.")
+        elif self.stopped and not (ok or failed):
+            self.v_status.set(f"Cancelado: {self.stopped} item(ns) interrompido(s).")
         else:
-            self.v_status.set(f"Concluído: {ok} com sucesso, {failed} com erro  ·  {fmt_size(done_b)} baixados")
+            extra = f", {self.stopped} interrompido(s)" if self.stopped else ""
+            self.v_status.set(f"Concluído: {ok} com sucesso, {failed} com erro{extra}  ·  {fmt_size(done_b)} baixados")
             if ok or failed:
                 self.bell()
                 if self.v_notify.get() and self._should_notify():

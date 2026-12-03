@@ -29,7 +29,7 @@ Interface gráfica moderna, em português, para o [yt-dlp](https://github.com/yt
 
 **Fila e histórico**
 
-- Fila com progresso por item e **painel de progresso total**, com cancelamento, “limpar concluídos” e nova tentativa para os que falharam
+- Fila com progresso por item e **painel de progresso total**, com cancelamento (inclusive pelo **✕** de cada item), “limpar concluídos” e nova tentativa para os que falharam
 - Histórico com busca, “abrir pasta”, “copiar link” e “usar de novo”
 - Aviso na tela quando os downloads terminam, mesmo com o programa em segundo plano
 
