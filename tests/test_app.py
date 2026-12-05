@@ -549,6 +549,63 @@ app.cancel.clear()
 itc["status"] = "Cancelado"
 app._remove_item(ic)
 
+# ------------------------------------------------------------ downloads simultâneos
+check("paralelo: padrão é 1 por vez",
+      g.DEFAULT_CFG["parallel"] == 1 and app.v_parallel.get() == "1 por vez", app.v_parallel.get())
+app.v_parallel.set("3 ao mesmo tempo")
+app._save_cfg()
+check("paralelo: preferência salva nas configurações", g.load_settings()["parallel"] == 3)
+app.v_parallel.set("2 ao mesmo tempo")
+
+conc = {"now": 0, "max": 0, "started": 0}
+conc_lock = threading.Lock()
+
+
+def fake_download(item, opts, stop=None):
+    with conc_lock:
+        conc["now"] += 1
+        conc["started"] += 1
+        conc["max"] = max(conc["max"], conc["now"])
+    time.sleep(0.25)
+    with conc_lock:
+        conc["now"] -= 1
+    return 0
+
+
+app._download = fake_download
+app.cancel.clear()
+app.running = False
+for iid in list(app.order):
+    app.items[iid]["status"] = "Aguardando"
+    app._remove_item(iid)
+for t in ("p1", "p2", "p3"):
+    app._add_item({"url": "u" + t, "title": t, "desc": "d", "opts": {}, "playlist": False, "est": 1})
+finals = []
+real_fim = app._on_fim
+
+
+def spy_fim(ok, failed):
+    finals.append((ok, failed))
+    real_fim(ok, failed)
+
+
+app._on_fim = spy_fim
+app._start_queue()
+end = time.time() + 25
+while time.time() < end and app.running:
+    app.update()
+    time.sleep(0.05)
+check("paralelo: dois downloads ao mesmo tempo", conc["max"] == 2, conc)
+check("paralelo: os três terminaram e o resumo saiu uma vez só",
+      finals == [(3, 0)] and all(i["status"] == "Concluído" for i in app.items.values()),
+      (finals, [i["status"] for i in app.items.values()]))
+del app._on_fim  # volta o método normal da classe
+del app._download
+app.v_parallel.set("1 por vez")
+for iid in list(app.order):
+    app.items[iid]["status"] = "Aguardando"
+    app._remove_item(iid)
+
 # o cartão só é redesenhado quando o valor muda de verdade
 row = g.QueueRow(app.qframe, "T", "d", on_remove=lambda: None)
 calls = []
@@ -1655,6 +1712,150 @@ check("desligar: preferência salva nas configurações", g.load_settings()["on_
 app.v_onfinish.set("Não fazer nada")
 app._save_cfg()
 g.power_off = real_power
+
+# ------------------------------------------------------------ utilitários novos
+d = g.parse_date_arg
+check("datas: aceita AAAA-MM-DD e AAAAMMDD", d("2025-01-31") == "20250131" and d("20250131") == "20250131")
+check("datas: vazio é permitido, inválida é recusada",
+      d("") == "" and d("2025-02-30") is None and d("31/01/2025") is None and d("abc") is None)
+check("menu de pastas: comando com e sem script",
+      g.context_menu_command(r"C:\app\VibeGrap.exe") == '"C:\\app\\VibeGrap.exe" --folder "%1"'
+      and "--folder" in g.context_menu_command(r"C:\py\python.exe", r"C:\app\ytdlp_gui.py")
+      and g.context_menu_command("x", "y").startswith('"x" "y"'))
+check("--folder: lê o caminho só se a pasta existir",
+      g.folder_from_argv(["--folder", TMP]) == TMP
+      and g.folder_from_argv(["--folder", os.path.join(TMP, "nao_existe")]) is None
+      and g.folder_from_argv([]) is None)
+
+if g.find_tool("ffmpeg"):
+    dest, msg = g.convert_local_to_mp4(os.path.join(TMP, "nao_existe.mp4"))
+    check("conversor local: arquivo inexistente dá erro claro", dest is None and "converter" in msg.lower(), msg)
+
+cfgfile = os.path.join(TMP, "cfg_export.json")
+g.export_settings_file(dict(g.DEFAULT_CFG, theme="Escuro", parallel=2), cfgfile)
+cfg_back, err = g.read_settings_file(cfgfile)
+check("backup: exporta e lê de volta", not err and cfg_back["theme"] == "Escuro" and cfg_back["parallel"] == 2, err)
+open(os.path.join(TMP, "cfg_ruim.json"), "w").write("{{{{")
+check("backup: arquivo inválido é recusado", "Não foi possível" in g.read_settings_file(os.path.join(TMP, "cfg_ruim.json"))[1])
+open(os.path.join(TMP, "cfg_lista.json"), "w").write("[1, 2]")
+check("backup: formato inesperado é recusado", g.read_settings_file(os.path.join(TMP, "cfg_lista.json"))[0] is None)
+open(os.path.join(TMP, "cfg_extra.json"), "w").write('{"folder": "C:/x", "desconhecido": 1, "parallel": "dois"}')
+cfg_extra, _ = g.read_settings_file(os.path.join(TMP, "cfg_extra.json"))
+check("backup: chaves/tipos desconhecidos são ignorados",
+      cfg_extra["folder"] == "C:/x" and cfg_extra["parallel"] == 1)
+
+# ------------------------------------------------------------ importar aplica na tela
+before_theme = app.v_theme.get()
+app._apply_settings(dict(g.DEFAULT_CFG, theme="Escuro", parallel=2, sound=False, loudnorm=True))
+check("importar: opções aplicadas na tela e salvas",
+      app.v_theme.get() == "Escuro" and app.v_parallel.get() == "2 ao mesmo tempo"
+      and app.v_sound.get() is False and app.v_loudnorm.get() is True
+      and g.load_settings()["parallel"] == 2, (app.v_theme.get(), app.v_parallel.get()))
+app._apply_settings(dict(g.DEFAULT_CFG, theme=before_theme))
+check("importar: restaura o tema anterior", app.v_theme.get() == before_theme)
+
+# ------------------------------------------------------------ som ao terminar
+sounds = []
+real_sound = g.play_finish_sound
+g.play_finish_sound = lambda: (sounds.append(1), True)[1]
+app.v_sound.set(True)
+app.cancel.clear()
+app.v_notify.set(False)
+app._on_fim(1, 0)
+check("som: toca quando configurado", bool(sounds))
+sounds.clear()
+app.v_sound.set(False)
+app._on_fim(1, 0)
+check("som: desligado nas configurações, não toca", not sounds)
+g.play_finish_sound = real_sound
+app.v_sound.set(True)
+
+# ------------------------------------------------------------ reordenar a fila
+for iid in list(app.order):
+    app.items[iid]["status"] = "Aguardando"
+    app._remove_item(iid)
+r = []
+for t in ("a", "b", "c"):
+    r.append(app._add_item({"url": t, "title": t, "desc": "d", "opts": {}, "playlist": False, "est": 1}))
+app._move_item(r[2], -1)
+check("fila: ↑ sobe o item", [app.items[i]["title"] for i in app.order] == ["a", "c", "b"])
+app._move_item(r[2], -1)  # já está na posição 1, sobe para 0
+check("fila: subir de novo", [app.items[i]["title"] for i in app.order] == ["c", "a", "b"])
+app.items[r[0]]["status"] = "Baixando"
+app._refresh_row(r[0])
+check("fila: item baixando não pode ser reordenado",
+      app.items[r[0]]["row"].btn_up.cget("state") == "disabled")
+app._move_item(r[0], 1)
+check("fila: reordenar item em andamento é ignorado", [app.items[i]["title"] for i in app.order] == ["c", "a", "b"])
+for iid in list(app.order):
+    app.items[iid]["status"] = "Aguardando"
+    app._remove_item(iid)
+
+# ------------------------------------------------------------ velocidade somada
+app.items.clear(); app.order.clear(); app.run_ids.clear()
+v1 = app._add_item({"url": "v1", "title": "v1", "desc": "d", "opts": {}, "playlist": False, "est": 1000})
+v2 = app._add_item({"url": "v2", "title": "v2", "desc": "d", "opts": {}, "playlist": False, "est": 1000})
+app.running = True
+app.run_ids = {v1, v2}
+for i in (v1, v2):
+    app.items[i]["status"] = "Baixando"
+app.items[v1]["speed"] = 2_000_000
+app.items[v2]["speed"] = 3_000_000
+app._refresh_total()
+check("paralelo: painel soma a velocidade dos dois", "4,8 MB/s" in txt(app.stat["speed"]), txt(app.stat["speed"]))
+app.running = False
+for i in (v1, v2):
+    app.items[i]["status"] = "Aguardando"
+    app._remove_item(i)
+
+# ------------------------------------------------------------ datas e loudnorm nas opções
+PL2 = {"_type": "playlist", "title": "Lista", "entries": [{"title": "A", "id": "1"}, {"title": "B", "id": "2"}]}
+PURL2 = "https://example.test/playlist?list=9"
+set_url(PURL2)
+app._on_info(PURL2, PL2)
+app.pl_items.select_all()
+app.v_dateafter.set("2025-01-31")
+app.v_datebefore.set("")
+item_d = app._build_item(PURL2)
+check("datas: entram como dateafter na playlist", item_d and item_d["opts"].get("dateafter") == "20250131",
+      item_d and item_d["opts"].get("dateafter"))
+app.v_dateafter.set("2025-02-30")
+warned = []
+real_warn = g.messagebox.showwarning
+g.messagebox.showwarning = lambda *a, **k: warned.append(a)
+check("datas: inválida avisa e não cria o item", app._build_item(PURL2) is None and warned)
+g.messagebox.showwarning = real_warn
+app.v_dateafter.set("")
+
+app.v_mode.set("audio")
+app.v_loudnorm.set(True)
+app.info = None
+item_l = app._build_item("https://example.test/video")
+check("loudnorm: só o conversor de áudio recebe o filtro",
+      item_l and "extractaudio+ffmpeg" in item_l["opts"].get("postprocessor_args", {}),
+      item_l and item_l["opts"].get("postprocessor_args"))
+app.v_loudnorm.set(False)
+app.v_mode.set("video")
+
+# ------------------------------------------------------------ busca no YouTube
+app._search_dialog()
+pump(0.2)
+fake_entries = [
+    {"title": "Primeiro vídeo", "url": "https://www.youtube.com/watch?v=aaa", "uploader": "Canal", "duration": 125},
+    {"id": "bbb", "title": "Segundo vídeo", "duration": 60},
+]
+app._search_done(app.search_win, fake_entries, "")
+check("busca: lista os resultados", len(app.search_list.winfo_children()) == 2,
+      len(app.search_list.winfo_children()))
+app._search_done(app.search_win, [], "Erro de rede")
+check("busca: vazio mostra aviso", "Erro de rede" in app.search_status.cget("text"))
+picked = []
+real_analyze = app._analyze
+app._analyze = lambda: picked.append(1)
+app._search_pick(app.search_win, "https://www.youtube.com/watch?v=aaa")
+check("busca: escolher preenche o link e analisa",
+      app.ent_url.get() == "https://www.youtube.com/watch?v=aaa" and picked)
+app._analyze = real_analyze
 
 # ------------------------------------------------------------ miniatura e análise (regressão: imagem morta)
 from PIL import Image as _PILImage  # noqa: E402

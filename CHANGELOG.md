@@ -2,6 +2,19 @@
 
 <!-- Ao publicar, crie a tag vX.Y.Z com o mesmo número desta primeira seção (veja CONTRIBUTING.md → Publicar uma versão). -->
 
+## [2.6.0]
+
+- **Downloads simultâneos:** em Configurações, escolha **1, 2 ou 3** downloads ao mesmo tempo. A velocidade no painel é a soma de todos, e o resumo só aparece quando o último terminar. **Cancelar** continua parando a fila inteira; o **✕** interrompe só o item escolhido.
+- **Buscar no YouTube:** no cartão do link, procure pelo nome e clique em um dos 10 primeiros resultados — o link vai para a análise e segue o fluxo normal.
+- **Filtro de data em canais e playlists:** campos “Só publicados” de/até (`AAAA-MM-DD`).
+- **Conversor local:** em Ferramentas, converte vídeos que já estão no computador para MP4 H.264/AAC (e completa o que o WhatsApp exige).
+- **Bandeja (Windows):** minimizar para a bandeja, com menu **Abrir** e **Sair**.
+- **Menu de pastas do Windows:** “Baixar com VibeGrap” no botão direito de uma pasta abre o programa já com ela como destino.
+- **Som ao terminar:** liga/desliga nas Configurações.
+- **Reordenar a fila:** setas **↑ ↓** nos itens que ainda estão aguardando (a ordem vale para o próximo início e para os downloads simultâneos).
+- **Normalizar volume (loudnorm):** opção para deixar os áudios no mesmo nível (só na conversão de áudio).
+- **Exportar/importar configurações:** backup em JSON, útil para trocar de computador.
+
 ## [2.5.0]
 
 - **Cancelar agora interrompe de verdade:** o pedido é tratado pelo yt-dlp como cancelamento (não vira erro de rede nem nova tentativa), vale também durante a junção/conversão e o botão mostra "Cancelando…" na hora.

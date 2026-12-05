@@ -223,7 +223,14 @@ DEFAULT_CFG = {
     "auto_ytdlp": True,
     "notify": True,
     "on_finish": "Não fazer nada",
+    "parallel": 1,
+    "sound": True,
+    "loudnorm": False,
+    "tray": False,
 }
+
+# quantos downloads podem rodar ao mesmo tempo (o valor fica no JSON como número)
+PARALLEL_LABELS = {1: "1 por vez", 2: "2 ao mesmo tempo", 3: "3 ao mesmo tempo"}
 
 # o que fazer quando a fila termina (o valor fica no JSON como o rótulo, igual ao tema)
 ON_FINISH = ("Não fazer nada", "Desligar o computador", "Suspender")
@@ -488,6 +495,28 @@ def make_whatsapp_compatible(path, ffmpeg=None, ffprobe=None, log=None, should_s
                 os.remove(tmp)
             except OSError:
                 pass
+
+
+def convert_local_to_mp4(path):
+    """Converte um arquivo local para MP4 H.264/AAC. Devolve (destino, mensagem de erro)."""
+    exe = find_tool("ffmpeg")
+    if not exe:
+        return None, "O ffmpeg não foi encontrado."
+    base, _ext = os.path.splitext(path)
+    dest = base + ".mp4"
+    if os.path.abspath(dest) == os.path.abspath(path):
+        dest = base + "-convertido.mp4"
+    args = [exe, "-y", "-hide_banner", "-loglevel", "error", "-i", path,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", dest]
+    try:
+        proc = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **_no_window())
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
+    if proc.returncode != 0:
+        detail = short((proc.stderr or b"").decode("utf-8", "replace").strip(), 200)
+        return None, "Não foi possível converter." + ((" " + detail) if detail else "")
+    return dest, ""
 
 
 def build_format(mode, height, exact_langs, lang_prefix, can_merge=True):
@@ -1087,6 +1116,279 @@ def power_off(kind):
         return str(exc)
 
 
+def play_finish_sound():
+    """Som curto de "terminou". Devolve True se tocou pelo sistema (Windows)."""
+    try:
+        if IS_WIN:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def parse_date_arg(text):
+    """Aceita 2026-01-31 ou 20260131. Vazio vira "". Inválido vira None."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    m = re.fullmatch(r"(\d{4})-?(\d{2})-?(\d{2})", t)
+    if not m:
+        return None
+    y, mo, d = m.groups()
+    try:
+        time.strptime(y + mo + d, "%Y%m%d")
+    except ValueError:
+        return None
+    return y + mo + d
+
+
+def export_settings_file(cfg, path):
+    """Grava as preferências num JSON legível (só as chaves conhecidas)."""
+    data = {k: cfg.get(k, DEFAULT_CFG[k]) for k in DEFAULT_CFG}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return path
+
+
+def read_settings_file(path):
+    """Lê um arquivo exportado. Devolve (cfg, erro); só aceita chaves e tipos conhecidos."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"Não foi possível ler o arquivo: {exc}"
+    if not isinstance(data, dict):
+        return None, "O arquivo não parece ser uma configuração do VibeGrap."
+    cfg = dict(DEFAULT_CFG)
+    for k, v in data.items():
+        if k in DEFAULT_CFG and type(v) is type(DEFAULT_CFG[k]):
+            cfg[k] = v
+    return cfg, ""
+
+
+CONTEXT_KEYS = (r"Software\Classes\Directory\shell\VibeGrap",
+                r"Software\Classes\Directory\Background\shell\VibeGrap")
+
+
+def context_menu_command(exe, script=None):
+    """Comando guardado no registro: abre o programa já com a pasta escolhida."""
+    if script:
+        return f'"{exe}" "{script}" --folder "%1"'
+    return f'"{exe}" --folder "%1"'
+
+
+def set_context_menu(enable, exe=None, script=None):
+    """Adiciona/remove "Baixar com VibeGrap" no menu de contexto de pastas (HKCU)."""
+    if not IS_WIN:
+        return "Esta opção só funciona no Windows."
+    try:
+        import winreg
+        if enable:
+            exe = exe or sys.executable
+            cmd = context_menu_command(exe, script)
+            for key in CONTEXT_KEYS:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
+                    winreg.SetValueEx(k, None, 0, winreg.REG_SZ, "Baixar com VibeGrap")
+                    winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, exe)
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key + r"\command") as k:
+                    winreg.SetValueEx(k, None, 0, winreg.REG_SZ, cmd)
+        else:
+            for key in CONTEXT_KEYS:
+                for sub in ("", r"\command"):
+                    try:
+                        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key + sub)
+                    except FileNotFoundError:
+                        pass
+        return ""
+    except Exception as exc:  # noqa: BLE001
+        return str(exc)
+
+
+def folder_from_argv(argv):
+    """Lê --folder "C:\\caminho" (usado pelo menu de contexto do Windows)."""
+    for i, arg in enumerate(argv):
+        if arg == "--folder" and i + 1 < len(argv):
+            path = argv[i + 1]
+            return path if os.path.isdir(path) else None
+    return None
+
+
+class TrayIcon:
+    """Ícone na bandeja do Windows: clique abre o programa; menu com Abrir e Sair."""
+
+    WM_TRAY = 0x8001
+    WM_CLOSE, WM_DESTROY, WM_COMMAND = 0x0010, 0x0002, 0x0111
+    WM_LBUTTONUP, WM_RBUTTONUP = 0x0202, 0x0205
+
+    def __init__(self, icon_path, tooltip, on_open, on_quit):
+        self._icon_path = icon_path or ""
+        self._tooltip = (tooltip or "VibeGrap")[:120]
+        self._on_open = on_open
+        self._on_quit = on_quit
+        self._hwnd = None
+        self._wndproc = None
+        self._ready = threading.Event()
+        self.error = ""
+        threading.Thread(target=self._run, daemon=True).start()
+        self._ready.wait(5)
+
+    def ok(self):
+        return bool(self._hwnd)
+
+    def stop(self):
+        hwnd, self._hwnd = self._hwnd, None
+        try:
+            if hwnd:
+                ctypes.windll.user32.PostMessageW(hwnd, self.WM_CLOSE, 0, 0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run(self):
+        try:
+            self._win32()
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)
+        finally:
+            self._ready.set()
+
+    def _safe(self, fn):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _win32(self):
+        HWND, UINT, WPARAM, LPARAM = ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t
+        LRESULT = ctypes.c_ssize_t
+        user32, kernel32, shell32 = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.shell32
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, UINT, WPARAM, LPARAM)
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class MSG(ctypes.Structure):
+            _fields_ = [("hwnd", HWND), ("message", UINT), ("wParam", WPARAM), ("lParam", LPARAM),
+                        ("time", ctypes.c_ulong), ("pt", POINT), ("lPrivate", ctypes.c_ulong)]
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", ctypes.c_void_p), ("hIcon", ctypes.c_void_p),
+                        ("hCursor", ctypes.c_void_p), ("hbrBackground", ctypes.c_void_p),
+                        ("lpszMenuName", ctypes.c_wchar_p), ("lpszClassName", ctypes.c_wchar_p)]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_ulong), ("hWnd", HWND), ("uID", UINT), ("uFlags", UINT),
+                        ("uCallbackMessage", UINT), ("hIcon", ctypes.c_void_p),
+                        ("szTip", ctypes.c_wchar * 128), ("dwState", ctypes.c_ulong),
+                        ("dwStateMask", ctypes.c_ulong), ("szInfo", ctypes.c_wchar * 256),
+                        ("uVersion", UINT), ("szInfoTitle", ctypes.c_wchar * 64),
+                        ("dwInfoFlags", ctypes.c_ulong), ("guidItem", ctypes.c_ubyte * 16),
+                        ("hBalloonIcon", ctypes.c_void_p)]
+
+        user32.CreateWindowExW.restype = HWND
+        user32.CreateWindowExW.argtypes = [ctypes.c_ulong, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong,
+                                          ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                          HWND, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        user32.CreatePopupMenu.restype = ctypes.c_void_p
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, UINT, ctypes.c_int, ctypes.c_int, UINT]
+        user32.LoadIconW.restype = ctypes.c_void_p
+        user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.DefWindowProcW.argtypes = [HWND, UINT, WPARAM, LPARAM]
+        user32.DestroyWindow.argtypes = [HWND]
+        user32.PostMessageW.argtypes = [HWND, UINT, WPARAM, LPARAM]
+        user32.SetForegroundWindow.argtypes = [HWND]
+        user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+        user32.AppendMenuW.argtypes = [ctypes.c_void_p, UINT, WPARAM, ctypes.c_wchar_p]
+        user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                          HWND, ctypes.c_void_p]
+        user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+        user32.GetMessageW.argtypes = [ctypes.c_void_p, HWND, UINT, UINT]
+        user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+        user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+        user32.DestroyMenu.argtypes = [ctypes.c_void_p]
+        shell32.Shell_NotifyIconW.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+
+        nid = NOTIFYICONDATAW()
+
+        def wndproc(hwnd, msg, wparam, lparam):
+            if msg == self.WM_TRAY:
+                if lparam == self.WM_LBUTTONUP:
+                    self._safe(self._on_open)
+                elif lparam == self.WM_RBUTTONUP:
+                    menu = user32.CreatePopupMenu()
+                    cmd = 0
+                    try:
+                        user32.AppendMenuW(menu, 0, 1, ctypes.c_wchar_p("Abrir o VibeGrap"))
+                        user32.AppendMenuW(menu, 0, 2, ctypes.c_wchar_p("Sair"))
+                        pt = POINT()
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        user32.SetForegroundWindow(hwnd)
+                        cmd = user32.TrackPopupMenu(menu, 0x0100, pt.x, pt.y, 0, hwnd, None)
+                    finally:
+                        user32.DestroyMenu(menu)
+                    if cmd == 1:
+                        self._safe(self._on_open)
+                    elif cmd == 2:
+                        self._safe(self._on_quit)
+                return 0
+            if msg == self.WM_COMMAND:
+                cmd = wparam & 0xFFFF
+                if cmd == 1:
+                    self._safe(self._on_open)
+                elif cmd == 2:
+                    self._safe(self._on_quit)
+                return 0
+            if msg == self.WM_CLOSE:
+                shell32.Shell_NotifyIconW(2, ctypes.byref(nid))
+                user32.DestroyWindow(hwnd)
+                return 0
+            if msg == self.WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._wndproc = WNDPROC(wndproc)
+        hinst = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._wndproc
+        wc.hInstance = hinst
+        wc.lpszClassName = ctypes.c_wchar_p("VibeGrapTray")
+        if not user32.RegisterClassW(ctypes.byref(wc)) and kernel32.GetLastError() != 1410:
+            raise OSError(f"RegisterClassW falhou ({kernel32.GetLastError()})")
+        hwnd = user32.CreateWindowExW(
+            0, ctypes.c_wchar_p("VibeGrapTray"), ctypes.c_wchar_p("VibeGrap"), 0,
+            0, 0, 0, 0, None, None, hinst, None,
+        )
+        if not hwnd:
+            raise OSError("CreateWindowExW falhou")
+        self._hwnd = hwnd
+        hicon = 0
+        if self._icon_path and os.path.isfile(self._icon_path):
+            hicon = user32.LoadImageW(None, ctypes.c_wchar_p(self._icon_path), 1, 0, 0, 0x10 | 0x40)
+        if not hicon:
+            hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = 0x1 | 0x2 | 0x4
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = hicon
+        nid.szTip = self._tooltip
+        if not shell32.Shell_NotifyIconW(0, ctypes.byref(nid)):
+            raise OSError("Shell_NotifyIconW falhou")
+        self._ready.set()
+        msg = MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+
 class Cancelado(yt_dlp.utils.DownloadCancelled):
     """Cancelamento pedido pelo usuário.
 
@@ -1296,18 +1598,30 @@ class PickList(ctk.CTkFrame):
 class QueueRow(ctk.CTkFrame):
     """Um cartão da fila de downloads."""
 
-    def __init__(self, master, title, desc, on_remove):
+    def __init__(self, master, title, desc, on_remove, on_up=None, on_down=None):
         super().__init__(master, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
         self.columnconfigure(0, weight=1)
         self.lbl_title = lbl(self, short(title), bold=True, size=14, anchor="w", justify="left")
         self.lbl_title.grid(row=0, column=0, sticky="ew", padx=(14, 6), pady=(10, 0))
         self.lbl_state = lbl(self, "Aguardando", muted=True, anchor="e")
         self.lbl_state.grid(row=0, column=1, sticky="e", padx=6, pady=(10, 0))
+        acts = ctk.CTkFrame(self, fg_color="transparent")
+        acts.grid(row=0, column=2, rowspan=2, padx=(0, 6))
+        self.btn_up = ctk.CTkButton(
+            acts, text="↑", width=24, height=24, corner_radius=8, fg_color="transparent",
+            hover_color=SOFT_H, text_color=MUTED, command=on_up or (lambda: None),
+        )
+        self.btn_up.pack(side="left", padx=1)
+        self.btn_down = ctk.CTkButton(
+            acts, text="↓", width=24, height=24, corner_radius=8, fg_color="transparent",
+            hover_color=SOFT_H, text_color=MUTED, command=on_down or (lambda: None),
+        )
+        self.btn_down.pack(side="left", padx=1)
         self.btn_x = ctk.CTkButton(
-            self, text="✕", width=28, height=28, corner_radius=8, fg_color="transparent",
+            acts, text="✕", width=28, height=28, corner_radius=8, fg_color="transparent",
             hover_color=SOFT_H, text_color=MUTED, command=on_remove,
         )
-        self.btn_x.grid(row=0, column=2, rowspan=2, padx=(0, 10))
+        self.btn_x.pack(side="left", padx=(2, 0))
         self.lbl_desc = lbl(self, short(desc, 80), muted=True, size=12, anchor="w")
         self.lbl_desc.grid(row=1, column=0, sticky="ew", padx=(14, 6))
         self.lbl_size = lbl(self, "", muted=True, size=12, anchor="e")
@@ -1373,6 +1687,10 @@ class App(ctk.CTk):
         self.lock = threading.Lock()
         self.cancel = threading.Event()
         self.worker = None
+        self.workers = []            # um thread por download simultâneo (o worker é o primeiro, por compatibilidade)
+        self.tray = None             # ícone na bandeja (Windows)
+        self.tray_open_requested = False
+        self.tray_quit_requested = False
         self.items = {}
         self.order = []
         self.seq = 0
@@ -1388,6 +1706,8 @@ class App(ctk.CTk):
         self.analyze_try = 0         # identifica a análise atual (respostas antigas são ignoradas)
         self.lists = []
         self.run_ids = set()
+        self.run_ok = self.run_failed = 0   # resumo somado dos workers simultâneos
+        self.run_active = 0
         self.skip = set()            # itens que o usuário mandou parar pelo X do cartão
         self.stopped = 0             # quantos foram interrompidos assim nesta rodada
         self.running = False
@@ -1416,10 +1736,16 @@ class App(ctk.CTk):
         self.current_page = "download"
 
         self._make_vars()
+        start_folder = folder_from_argv(sys.argv)  # menu de contexto do Windows: --folder "C:\..."
+        if start_folder:
+            self.v_folder.set(start_folder)
         self._build()
         self._show("download")
         self._on_mode()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Unmap>", self._on_unmap, add="+")
+        if self.v_tray.get():
+            self.after(400, self._start_tray)
         self.after(80, self._pump)
         self.after(500, self._startup_check)
         self.after(3000, self._startup_update_check)
@@ -1477,6 +1803,14 @@ class App(ctk.CTk):
         self.v_auto_ytdlp = tk.BooleanVar(value=c["auto_ytdlp"])
         self.v_notify = tk.BooleanVar(value=c["notify"])
         self.v_onfinish = tk.StringVar(value=c["on_finish"] if c["on_finish"] in ON_FINISH else ON_FINISH[0])
+        self.v_parallel = tk.StringVar(
+            value=PARALLEL_LABELS[c["parallel"] if c["parallel"] in PARALLEL_LABELS else 1]
+        )
+        self.v_sound = tk.BooleanVar(value=c["sound"])
+        self.v_loudnorm = tk.BooleanVar(value=c["loudnorm"])
+        self.v_tray = tk.BooleanVar(value=c["tray"] if IS_WIN else False)
+        self.v_dateafter = tk.StringVar()
+        self.v_datebefore = tk.StringVar()
         self.v_hsearch = tk.StringVar()
         self.v_status = tk.StringVar(value="Pronto.")
         self.v_audio_hint = tk.StringVar(value="Analise um link para listar as faixas de áudio disponíveis.")
@@ -1736,10 +2070,13 @@ class App(ctk.CTk):
         self.btn_analyze = btn(row, "Analisar", self._analyze, "primary", width=110, height=42)
         self.btn_analyze.grid(row=0, column=2, padx=(8, 0))
         row2 = ctk.CTkFrame(c, fg_color="transparent")
-        row2.pack(fill="x", padx=16, pady=(0, 14))
+        row2.pack(fill="x", padx=16, pady=(0, 4))
         switch(row2, "É um link de playlist (ou vídeo dentro de uma)", self.v_playlist).pack(side="left")
-        btn(row2, "Adicionar à fila", self._add_clicked, "soft", width=140, height=30).pack(side="right")
-        btn(row2, "Vários links…", self._batch_dialog, "ghost", width=96, height=30).pack(side="right", padx=(0, 6))
+        row3 = ctk.CTkFrame(c, fg_color="transparent")
+        row3.pack(fill="x", padx=16, pady=(0, 14))
+        btn(row3, "Buscar no YouTube…", self._search_dialog, "ghost", width=150, height=30).pack(side="left")
+        btn(row3, "Adicionar à fila", self._add_clicked, "soft", width=140, height=30).pack(side="right")
+        btn(row3, "Vários links…", self._batch_dialog, "ghost", width=96, height=30).pack(side="right", padx=(0, 6))
 
         # --- informações do vídeo
         c = card(wrap)
@@ -1871,6 +2208,14 @@ class App(ctk.CTk):
         side.grid(row=0, column=1, sticky="n", padx=(14, 0))
         btn(side, "Selecionar tudo", self.pl_items.select_all, "soft", width=150).pack(pady=(0, 6))
         btn(side, "Limpar seleção", self.pl_items.select_none, "soft", width=150).pack()
+
+        dates = ctk.CTkFrame(tab, fg_color="transparent")
+        dates.pack(fill="x", pady=(0, 8))
+        lbl(dates, "Só publicados", muted=True).pack(side="left")
+        entry(dates, self.v_dateafter, width=110, placeholder_text="AAAA-MM-DD").pack(side="left", padx=(6, 10))
+        lbl(dates, "até", muted=True).pack(side="left")
+        entry(dates, self.v_datebefore, width=110, placeholder_text="AAAA-MM-DD").pack(side="left", padx=(6, 10))
+        lbl(dates, "vale para canais e playlists", muted=True, size=12).pack(side="left")
 
         sw = ctk.CTkFrame(tab, fg_color="transparent")
         sw.pack(fill="x", pady=(0, 10))
@@ -2238,6 +2583,9 @@ class App(ctk.CTk):
             return f
 
         row(5, "ou arquivo cookies.txt", cookie_row, "funciona com qualquer navegador")
+        row(6, "Downloads simultâneos",
+            lambda p: menu(p, self.v_parallel, list(PARALLEL_LABELS.values()), width=180),
+            "quantos baixam ao mesmo tempo")
         self.lbl_ckhint = lbl(wrap, "", muted=True, size=12, anchor="w", justify="left", wraplength=760)
         self.lbl_ckhint.pack(anchor="w", padx=18, pady=(0, 4))
         self._refresh_cookie_hint()
@@ -2258,6 +2606,22 @@ class App(ctk.CTk):
         switch(s, "Verificar se há versão nova do programa ao abrir", self.v_autoupdate).pack(anchor="w", pady=5)
         switch(s, "Manter o yt-dlp atualizado sozinho (confere o hash oficial)", self.v_auto_ytdlp).pack(anchor="w", pady=5)
         switch(s, "Avisar quando os downloads terminarem (com o programa em segundo plano)", self.v_notify).pack(anchor="w", pady=5)
+        switch(s, "Tocar um som quando os downloads terminarem", self.v_sound).pack(anchor="w", pady=5)
+        switch(s, "Normalizar o volume dos áudios (loudnorm)", self.v_loudnorm).pack(anchor="w", pady=5)
+        switch(s, "Minimizar para a bandeja (Windows)", self.v_tray, command=self._toggle_tray).pack(anchor="w", pady=5)
+
+        # --- backup das preferências
+        c = card(wrap)
+        c.pack(fill="x", pady=6)
+        s = ctk.CTkFrame(c, fg_color="transparent")
+        s.pack(fill="x", padx=18, pady=16)
+        lbl(s, "Backup das preferências", bold=True).pack(anchor="w")
+        lbl(s, "Leva pasta, tema, cookies, limites e as demais opções para outro computador.",
+            muted=True, size=12).pack(anchor="w", pady=(2, 8))
+        rowb = ctk.CTkFrame(s, fg_color="transparent")
+        rowb.pack(anchor="w")
+        btn(rowb, "Exportar…", self._export_cfg, "soft", width=130).pack(side="left")
+        btn(rowb, "Importar…", self._import_cfg, "soft", width=130).pack(side="left", padx=(8, 0))
 
         # --- ao terminar a fila
         c = card(wrap)
@@ -2297,6 +2661,19 @@ class App(ctk.CTk):
         for b in self.tool_buttons:
             b.pack(fill="x", pady=4)
         btn(inner, "Abrir pasta das ferramentas", lambda: open_folder(BIN_DIR), "ghost").pack(fill="x", pady=4)
+
+        c4 = card(wrap)
+        c4.pack(fill="x", pady=6)
+        extra = ctk.CTkFrame(c4, fg_color="transparent")
+        extra.pack(fill="x", padx=18, pady=16)
+        lbl(extra, "Extras", bold=True).pack(anchor="w")
+        lbl(extra, "Converter um vídeo que já está no computador ou integrar com o menu de pastas do Windows.",
+            muted=True, size=12).pack(anchor="w", pady=(2, 8))
+        btn(extra, "Converter vídeo local para MP4 (WhatsApp)…", self._convert_local_dialog, "soft").pack(anchor="w", pady=4)
+        rowb = ctk.CTkFrame(extra, fg_color="transparent")
+        rowb.pack(anchor="w", pady=(4, 0))
+        btn(rowb, "Adicionar ao menu de pastas", self._context_add, "soft", width=210).pack(side="left")
+        btn(rowb, "Remover do menu", self._context_remove, "ghost", width=160).pack(side="left", padx=(8, 0))
 
         c3 = card(wrap)
         c3.pack(fill="x", pady=6)
@@ -2610,17 +2987,325 @@ class App(ctk.CTk):
             proxy=self.v_proxy.get(), limit=self.v_limit.get(), meta=self.v_meta.get(), thumb=self.v_thumb.get(),
             overwrite=self.v_overwrite.get(), theme=self.v_theme.get(), auto_update=self.v_autoupdate.get(),
             auto_ytdlp=self.v_auto_ytdlp.get(), notify=self.v_notify.get(), on_finish=self.v_onfinish.get(),
+            parallel=self._parallel_value(), sound=self.v_sound.get(), loudnorm=self.v_loudnorm.get(),
+            tray=self.v_tray.get(),
         )
         save_settings(self.cfg)
 
+    def _parallel_value(self):
+        """Quantos downloads ao mesmo tempo (1 a 3), a partir do rótulo escolhido."""
+        for n, label in PARALLEL_LABELS.items():
+            if self.v_parallel.get() == label:
+                return n
+        return 1
+
+    def _workers_alive(self):
+        return any(w.is_alive() for w in self.workers)
+
     def _on_close(self):
-        if self.worker and self.worker.is_alive():
+        if self._workers_alive():
             if not messagebox.askyesno("Sair", "Há downloads em andamento. Cancelar e sair?"):
                 return
             self.cancel.set()
         self._cancel_power_off(quiet=True)  # sair do programa cancela um desligamento agendado
         self._save_cfg()
         self.destroy()
+
+    # ------------------------------------------------------------ preferências: exportar/importar
+    def _export_cfg(self):
+        path = filedialog.asksaveasfilename(
+            title="Exportar configurações", defaultextension=".json",
+            filetypes=[("Configurações do VibeGrap", "*.json")],
+            initialfile="vibegrap-config.json",
+        )
+        if not path:
+            return
+        try:
+            export_settings_file(self.cfg, path)
+            self.v_status.set("Configurações exportadas.")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Exportar", f"Não foi possível salvar:\n{exc}")
+
+    def _import_cfg(self):
+        path = filedialog.askopenfilename(
+            title="Importar configurações",
+            filetypes=[("Configurações do VibeGrap", "*.json"), ("Todos os arquivos", "*.*")],
+        )
+        if not path:
+            return
+        cfg, err = read_settings_file(path)
+        if err:
+            messagebox.showerror("Importar", err)
+            return
+        if messagebox.askyesno("Importar", "Substituir as preferências atuais pelas do arquivo?"):
+            self._apply_settings(cfg)
+
+    def _apply_settings(self, cfg):
+        """Leva um dicionário de configurações para a tela e salva."""
+        theme = cfg["theme"] if cfg["theme"] in THEMES else "Sistema"
+        self.v_folder.set(cfg["folder"])
+        self.v_theme.set(theme)
+        self.v_browser.set(cfg["browser"] if cfg["browser"] in BROWSERS else "Nenhum")
+        self.v_template.set(cfg["template"] if cfg["template"] in TEMPLATES else "Título")
+        self.v_onfinish.set(cfg["on_finish"] if cfg["on_finish"] in ON_FINISH else ON_FINISH[0])
+        self.v_parallel.set(PARALLEL_LABELS[cfg["parallel"] if cfg["parallel"] in PARALLEL_LABELS else 1])
+        self.v_container.set(cfg["container"] if cfg["container"] in CONTAINERS else "mp4")
+        self.v_afmt.set(cfg["audio_fmt"] if cfg["audio_fmt"] in AUDIO_FORMATS else "mp3")
+        self.v_aq.set(cfg["audio_q"])
+        self.v_plfolder.set(cfg["playlist_folder"])
+        self.v_limit.set(cfg["limit"])
+        self.v_proxy.set(cfg["proxy"])
+        self.v_cookiefile.set(cfg["cookiefile"])
+        self.v_meta.set(cfg["meta"])
+        self.v_thumb.set(cfg["thumb"])
+        self.v_overwrite.set(cfg["overwrite"])
+        self.v_autoupdate.set(cfg["auto_update"])
+        self.v_auto_ytdlp.set(cfg["auto_ytdlp"])
+        self.v_notify.set(cfg["notify"])
+        self.v_sound.set(cfg["sound"])
+        self.v_loudnorm.set(cfg["loudnorm"])
+        self.v_tray.set(cfg["tray"] if IS_WIN else False)
+        mode = cfg["mode"] if cfg["mode"] in ("audio", "video") else "video"
+        self.v_mode.set(mode)
+        self.seg_mode.set("Só áudio" if mode == "audio" else "Vídeo + áudio")
+        self.v_plaudio.set(mode == "audio")
+        ctk.set_appearance_mode(THEMES.get(theme, "system"))
+        for pl in self.lists:
+            pl.restyle()
+        self._save_cfg()
+        self._on_mode()
+        if getattr(self, "lbl_ckhint", None) is not None:
+            self._refresh_cookie_hint()
+        self._toggle_tray()
+        self.v_status.set("Configurações importadas.")
+
+    # ------------------------------------------------------------ bandeja (Windows)
+    def _toggle_tray(self):
+        if not self.v_tray.get():
+            self._stop_tray()
+            return
+        if not IS_WIN:
+            self.v_tray.set(False)
+            self._save_cfg()
+            messagebox.showinfo("Bandeja", "A bandeja só está disponível no Windows.")
+            return
+        self._start_tray()
+
+    def _start_tray(self):
+        if self.tray is not None:
+            return
+        self.tray = TrayIcon(
+            resource_path("assets/VibeGrap_icon.ico"), "VibeGrap",
+            on_open=lambda: setattr(self, "tray_open_requested", True),
+            on_quit=lambda: setattr(self, "tray_quit_requested", True),
+        )
+        if not self.tray.ok():
+            err = self.tray.error
+            self.tray = None
+            self.v_tray.set(False)
+            self._save_cfg()
+            messagebox.showerror("Bandeja", "Não foi possível criar o ícone na bandeja.\n\n" + (err or ""))
+
+    def _stop_tray(self):
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
+        try:
+            if self.state() == "withdrawn":
+                self.deiconify()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_unmap(self, _event=None):
+        if not self.v_tray.get() or self.tray is None:
+            return
+        try:
+            if self.state() == "iconic":
+                self.after(150, self._hide_to_tray)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hide_to_tray(self):
+        try:
+            if self.v_tray.get() and self.tray is not None and self.state() == "iconic":
+                self.withdraw()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _tray_open(self):
+        try:
+            self.deiconify()
+            self.state("normal")
+            self.lift()
+            self.focus_force()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------ menu de pastas do Windows
+    def _context_add(self):
+        exe = sys.executable
+        script = None if FROZEN else os.path.abspath(__file__)
+        err = set_context_menu(True, exe, script)
+        if err:
+            messagebox.showerror("Menu de pastas", err)
+        else:
+            messagebox.showinfo(
+                "Menu de pastas",
+                'Pronto. Clique com o botão direito numa pasta e escolha "Baixar com VibeGrap".',
+            )
+
+    def _context_remove(self):
+        err = set_context_menu(False)
+        if err:
+            messagebox.showerror("Menu de pastas", err)
+        else:
+            self.v_status.set("Menu de pastas removido.")
+
+    # ------------------------------------------------------------ conversor local
+    def _convert_local_dialog(self):
+        if not ffmpeg_location():
+            messagebox.showwarning("Converter", "O ffmpeg não foi encontrado. Use “Baixar / atualizar ffmpeg” acima.")
+            return
+        paths = filedialog.askopenfilenames(
+            title="Escolha os vídeos para converter",
+            filetypes=[("Vídeos", "*.mp4 *.mkv *.webm *.mov *.avi *.m4v *.ts *.flv"), ("Todos os arquivos", "*.*")],
+        )
+        if not paths:
+            return
+        self.v_status.set("Convertendo vídeos…")
+        threading.Thread(target=self._convert_local_worker, args=(list(paths),), daemon=True).start()
+
+    def _convert_local_worker(self, paths):
+        ok = fail = 0
+        for path in paths:
+            name = os.path.basename(path)
+            try:
+                if path.lower().endswith(".mp4"):
+                    changed, msg = make_whatsapp_compatible(path, log=lambda s: self.q.put(("log", s)))
+                    ok += 1
+                    self.q.put(("log", f"{name}: {msg or 'já estava no formato do WhatsApp.'}"))
+                else:
+                    dest, err = convert_local_to_mp4(path)
+                    if dest:
+                        ok += 1
+                        self.q.put(("log", f"{name}: convertido para {os.path.basename(dest)}."))
+                    else:
+                        fail += 1
+                        self.q.put(("log", f"{name}: {err}"))
+            except Exception as exc:  # noqa: BLE001
+                fail += 1
+                self.q.put(("log", f"{name}: {exc}"))
+        self.q.put(("status", f"Conversão local: {ok} ok, {fail} com problema."))
+
+    # ------------------------------------------------------------ busca no YouTube
+    def _search_dialog(self):
+        win = getattr(self, "search_win", None)
+        if win is not None and win.winfo_exists():
+            win.focus()
+            return
+        win = self.search_win = ctk.CTkToplevel(self, fg_color=BG)
+        win.title("Buscar no YouTube")
+        win.geometry("660x520")
+        win.transient(self)
+        top = ctk.CTkFrame(win, fg_color="transparent")
+        top.pack(fill="x", padx=16, pady=(16, 8))
+        top.columnconfigure(0, weight=1)
+        self.search_entry = entry(top, placeholder_text="ex.: documentário sobre o oceano")
+        self.search_entry.grid(row=0, column=0, sticky="ew")
+        self.search_entry.bind("<Return>", lambda _e: self._search_start(win))
+        btn(top, "Buscar", lambda: self._search_start(win), "primary", width=100).grid(row=0, column=1, padx=(8, 0))
+        self.search_status = lbl(win, "Digite um termo para ver os 10 primeiros resultados do YouTube.",
+                                 muted=True, size=12, anchor="w")
+        self.search_status.pack(fill="x", padx=18)
+        self.search_list = ctk.CTkScrollableFrame(win, fg_color="transparent", corner_radius=0)
+        self.search_list.pack(fill="both", expand=True, padx=10, pady=8)
+        btn(win, "Fechar", win.destroy, "soft", width=110).pack(anchor="e", padx=16, pady=(0, 12))
+        win.after(150, lambda: self.search_entry.focus_set())
+
+    def _search_start(self, win):
+        term = self.search_entry.get().strip()
+        if not term:
+            self.search_status.configure(text="Digite o que quer procurar.")
+            return
+        for w in self.search_list.winfo_children():
+            w.destroy()
+        self.search_status.configure(text="Buscando…")
+        threading.Thread(target=self._search_worker, args=(win, term), daemon=True).start()
+
+    def _search_worker(self, win, term):
+        try:
+            opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True,
+                    "noprogress": True, "socket_timeout": 20}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch10:{term}", download=False) or {}
+            entries = [e for e in (info.get("entries") or []) if e]
+            self.q.put(("search", win, entries, ""))
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("search", win, [], friendly_error(clean_error(exc))))
+
+    def _search_done(self, win, entries, error):
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        for w in self.search_list.winfo_children():
+            w.destroy()
+        if error:
+            self.search_status.configure(text=error)
+            return
+        if not entries:
+            self.search_status.configure(text="Nenhum resultado. Tente outras palavras.")
+            return
+        self.search_status.configure(text=f"{len(entries)} resultado(s). Clique em um para analisar.")
+        for e in entries[:10]:
+            url = e.get("url") or e.get("webpage_url") or ""
+            if not url.startswith("http"):
+                url = f"https://www.youtube.com/watch?v={e.get('id')}"
+            parts = [short(e.get("title") or url, 70)]
+            who = e.get("uploader") or e.get("channel")
+            if who:
+                parts.append(short(who, 24))
+            if e.get("duration"):
+                parts.append(fmt_dur(e["duration"]))
+            b = ctk.CTkButton(
+                self.search_list, text="  ·  ".join(parts), anchor="w", height=42, corner_radius=10,
+                fg_color="transparent", hover_color=SOFT_H, text_color=TXT, font=font(12),
+                command=lambda u=url: self._search_pick(win, u),
+            )
+            b.pack(fill="x", pady=2)
+
+    def _search_pick(self, win, url):
+        if not url:
+            return
+        try:
+            win.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+        self.ent_url.delete(0, "end")
+        self.ent_url.insert(0, url)
+        self._analyze()
+
+    # ------------------------------------------------------------ reordenar a fila
+    def _move_item(self, iid, delta):
+        with self.lock:
+            it = self.items.get(iid)
+            if not it or it["status"] != "Aguardando" or iid not in self.order:
+                return
+            i = self.order.index(iid)
+            j = i + delta
+            if not 0 <= j < len(self.order):
+                return
+            self.order[i], self.order[j] = self.order[j], self.order[i]
+        self._repack_queue()
+
+    def _repack_queue(self):
+        for iid in self.order:
+            self.items[iid]["row"].pack_forget()
+        for iid in self.order:
+            self.items[iid]["row"].pack(fill="x", pady=5, padx=2)
 
     # ------------------------------------------------------------ opções comuns
     def _base_opts(self):
@@ -2935,6 +3620,18 @@ class App(ctk.CTk):
         notes = []
         compat = False  # MP4 de vídeo: depois do download garantimos H.264/AAC (WhatsApp)
 
+        after = parse_date_arg(self.v_dateafter.get())
+        before = parse_date_arg(self.v_datebefore.get())
+        if after is None or before is None:
+            messagebox.showwarning("Atenção", "Data inválida. Use AAAA-MM-DD (ex.: 2025-01-31).")
+            return None
+        if is_playlist and (after or before):
+            if after:
+                opts["dateafter"] = after
+            if before:
+                opts["datebefore"] = before
+            notes.append(f"data {after or 'início'}→{before or 'hoje'}")
+
         # --- áudio / vídeo
         if mode == "audio":
             codec = self.v_afmt.get()
@@ -2944,6 +3641,10 @@ class App(ctk.CTk):
                 if codec in ("mp3", "m4a", "opus"):
                     pp["preferredquality"] = self.v_aq.get()
                 pps.append(pp)
+                if self.v_loudnorm.get():
+                    # só o conversor de áudio recebe o filtro (a junção de vídeo não pode re-encodar)
+                    opts["postprocessor_args"] = {"extractaudio+ffmpeg": ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]}
+                    notes.append("volume normalizado")
             else:
                 self._log("Aviso: sem ffmpeg, o áudio será salvo no formato original (sem conversão).")
             notes.append("Áudio " + (codec.upper() if codec != "best" else "original"))
@@ -3051,7 +3752,12 @@ class App(ctk.CTk):
             iid = str(self.seq)
             item["status"] = "Aguardando"
             self._reset_progress(item)
-            row = QueueRow(self.qframe, item["title"], item["desc"], on_remove=lambda i=iid: self._remove_item(i))
+            row = QueueRow(
+                self.qframe, item["title"], item["desc"],
+                on_remove=lambda i=iid: self._remove_item(i),
+                on_up=lambda i=iid: self._move_item(i, -1),
+                on_down=lambda i=iid: self._move_item(i, 1),
+            )
             row.pack(fill="x", pady=5, padx=2)
             if item.get("est"):
                 row.set_size(f"~{fmt_size(item['est'])}")
@@ -3131,7 +3837,7 @@ class App(ctk.CTk):
             self._remove_item(iid)
 
     def _start_queue(self):
-        if self.worker and self.worker.is_alive():
+        if self._workers_alive():
             return
         with self.lock:
             for iid in self.order:
@@ -3144,9 +3850,12 @@ class App(ctk.CTk):
                 self.v_status.set("A fila está vazia — adicione um link.")
                 return
             self.run_ids = set(waiting)
+        n = max(1, min(self._parallel_value(), len(waiting)))
         self.cancel.clear()
         self.skip.clear()
         self.stopped = 0
+        self.run_ok = self.run_failed = 0
+        self.run_active = n
         self._cancel_power_off(quiet=True)  # começou outra fila: não desligue o PC no meio dela
         self.running = True
         self._set_total_active(True)
@@ -3157,9 +3866,11 @@ class App(ctk.CTk):
         self.stat_text["pct_val"] = 0.0
         self.bar_total.set(0)
         self.lbl_pct.configure(text="0%")
-        self.v_status.set("Baixando…")
-        self.worker = threading.Thread(target=self._worker, daemon=True)
-        self.worker.start()
+        self.v_status.set("Baixando…" if n == 1 else f"Baixando {n} ao mesmo tempo…")
+        self.workers = [threading.Thread(target=self._worker, daemon=True) for _ in range(n)]
+        self.worker = self.workers[0]  # compatibilidade: o programa antigo só tinha um
+        for t in self.workers:
+            t.start()
 
     def _row_reset(self, iid):
         row = self.items[iid]["row"]
@@ -3211,7 +3922,8 @@ class App(ctk.CTk):
                 opts = dict(opts, impersonate=target)
                 self._reset_progress(item)
 
-    def _worker(self):
+    def _run_items(self):
+        """Baixa os itens 'Aguardando' até acabarem (ou cancelarem). Devolve (ok, falhas)."""
         ok = failed = 0
         while not self.cancel.is_set():
             with self.lock:
@@ -3254,7 +3966,23 @@ class App(ctk.CTk):
                     if cookie_error(raw):
                         self.q.put(("log", COOKIE_HELP))
             self.q.put(("state", iid, item["status"], error))
-        self.q.put(("fim", ok, failed))
+        return ok, failed
+
+    def _worker(self):
+        """Um dos threads da fila: roda os itens e avisa o fim só quando o último terminar."""
+        ok = failed = 0
+        try:
+            ok, failed = self._run_items()
+        except Exception as exc:  # noqa: BLE001 - um erro inesperado não pode deixar a fila presa
+            self.q.put(("log", f"(erro interno na fila: {exc})"))
+        finally:
+            with self.lock:
+                self.run_ok += ok
+                self.run_failed += failed
+                self.run_active -= 1
+                ultimo = self.run_active <= 0
+            if ultimo:
+                self.q.put(("fim", self.run_ok, self.run_failed))
 
     def _stop_requested(self, iid):
         return self.cancel.is_set() or iid in self.skip
@@ -3299,7 +4027,7 @@ class App(ctk.CTk):
         it = self.items.get(iid)
         if not it:
             return
-        self.cur_speed = d["speed"] if not d["finished"] else self.cur_speed
+        it["speed"] = 0 if d["finished"] else (d["speed"] or 0)  # cada item guarda a sua; o painel soma
         idx, n = d.get("idx"), d.get("n")
         if it["playlist"] and idx and n:
             it["n_entries"] = n
@@ -3366,6 +4094,9 @@ class App(ctk.CTk):
         else:
             row.set_state("Aguardando")
         row.btn_x.configure(state="normal")  # o X também interrompe um item que está baixando
+        movable = "normal" if status == "Aguardando" else "disabled"
+        row.btn_up.configure(state=movable)
+        row.btn_down.configure(state=movable)
 
     def _on_state(self, iid, status, extra):
         it = self.items.get(iid)
@@ -3427,10 +4158,13 @@ class App(ctk.CTk):
             self._stat("bytes", f"{fmt_size(done_b)} / ~{fmt_size(max(total_b, done_b))}")
         else:
             self._stat("bytes", f"{fmt_size(done_b)} baixados")
-        if self.running and self.cur_speed:
-            self._stat("speed", f"{fmt_size(self.cur_speed)}/s")
+        # com vários downloads ao mesmo tempo, a velocidade do painel é a soma deles
+        speed = sum(self.items[i].get("speed", 0) for i in ids if self.items[i]["status"] == "Baixando")
+        self.cur_speed = speed
+        if self.running and speed:
+            self._stat("speed", f"{fmt_size(speed)}/s")
             if total_b and not unknown and total_b > done_b:
-                self._stat("eta", fmt_dur((total_b - done_b) / self.cur_speed))
+                self._stat("eta", fmt_dur((total_b - done_b) / speed))
             else:
                 self._stat("eta", "calculando…")
         elif not self.running:
@@ -3449,6 +4183,12 @@ class App(ctk.CTk):
             self._analyze_recover(exc)
 
     def _pump(self):
+        if self.tray_open_requested:
+            self.tray_open_requested = False
+            self._tray_open()
+        if self.tray_quit_requested:
+            self.tray_quit_requested = False
+            self._on_close()
         dirty = False
         rows = set()
         try:
@@ -3512,6 +4252,10 @@ class App(ctk.CTk):
                         self._on_upd_msg(msg)
                     elif kind == "ytdlp":
                         self._on_ytdlp_msg(msg)
+                    elif kind == "search":
+                        self._search_done(msg[1], msg[2], msg[3])
+                    elif kind == "status":
+                        self.v_status.set(msg[1])
                 except Exception as exc:  # noqa: BLE001
                     self._ui_error(exc)
         except queue.Empty:
@@ -3561,7 +4305,8 @@ class App(ctk.CTk):
             extra = f", {self.stopped} interrompido(s)" if self.stopped else ""
             self.v_status.set(f"Concluído: {ok} com sucesso, {failed} com erro{extra}  ·  {fmt_size(done_b)} baixados")
             if ok or failed:
-                self.bell()
+                if self.v_sound.get() and not play_finish_sound():
+                    self.bell()  # nos sistemas sem som do sistema, o bell do Tk
                 if self.v_notify.get() and self._should_notify():
                     self._toast(
                         "Downloads terminados" if not failed else "Downloads terminaram com erros",
@@ -3640,7 +4385,7 @@ class App(ctk.CTk):
         info = self.update_info
         if not info:
             return
-        if self.worker and self.worker.is_alive():
+        if self._workers_alive():
             messagebox.showwarning("Atualização", "Há downloads em andamento. Termine ou cancele antes de atualizar.")
             return
         notes = short(info["notes"], 500) if info["notes"] else "(sem notas)"

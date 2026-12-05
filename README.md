@@ -29,7 +29,11 @@ Interface gráfica moderna, em português, para o [yt-dlp](https://github.com/yt
 
 **Fila e histórico**
 
-- Fila com progresso por item e **painel de progresso total**, com cancelamento (inclusive pelo **✕** de cada item), “limpar concluídos” e nova tentativa para os que falharam
+- Fila com progresso por item e **painel de progresso total**, com cancelamento (inclusive pelo **✕** de cada item), “limpar concluídos”, nova tentativa para os que falharam e **setas ↑ ↓** para reordenar
+- **Buscar no YouTube** pelo próprio programa: procure pelo nome e clique no resultado para analisar
+- Filtro de data em canais e playlists (publicados de/até)
+- **Bandeja:** minimizar para a bandeja (Windows), com menu Abrir/Sair
+- **Downloads simultâneos:** 1, 2 ou 3 ao mesmo tempo (em Configurações), com a velocidade somada no painel
 - Histórico com busca, “abrir pasta”, “copiar link” e “usar de novo”
 - Aviso na tela quando os downloads terminam, mesmo com o programa em segundo plano
 
@@ -38,7 +42,8 @@ Interface gráfica moderna, em português, para o [yt-dlp](https://github.com/yt
 - Cookies do navegador (ou arquivo `cookies.txt`), proxy e limite de velocidade
 - **Ajuda com cookies no programa:** aviso ao escolher o navegador (Firefox funciona; Chrome/Edge/Brave novos bloqueiam), botão **“Testar acesso ao site”** que confere na hora se os cookies liberam o link, e passo a passo de como exportar um `cookies.txt`
 - Tema claro, escuro ou **sistema** (vermelho, branco e preto)
-- Aba **Ferramentas** para baixar/atualizar ffmpeg, Deno e yt-dlp (conferido por hash)
+- Aba **Ferramentas** para baixar/atualizar ffmpeg, Deno e yt-dlp (conferido por hash), converter vídeos locais para MP4 e integrar com o menu de pastas do Windows
+- **Exportar/importar configurações** (backup em JSON) e **normalizar volume** dos áudios
 - Aba **Registro** com as mensagens detalhadas do yt-dlp
 - **Botão de atualização:** avisa quando há versão nova e instala com um clique
 - **Desligar ou suspender ao terminar:** escolha em Configurações o que fazer quando a fila acabar, com 60 segundos para cancelar antes
