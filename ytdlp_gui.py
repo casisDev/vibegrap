@@ -399,6 +399,26 @@ def probe_media_streams(path, ffprobe=None):
         return None
 
 
+def split_ratelimit(base, n):
+    """Fatia do limite total para cada download simultâneo (0 = sem limite)."""
+    return max(1, int(base / max(1, int(n)))) if base else 0
+
+
+def probe_duration(path, ffprobe=None):
+    """Duração do arquivo em segundos; 0 quando não dá para saber."""
+    exe = ffprobe or find_tool("ffprobe")
+    if not exe:
+        return 0.0
+    try:
+        out = subprocess.run(
+            [exe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+            capture_output=True, text=True, timeout=60, **_no_window(),
+        )
+        return float((out.stdout or "").strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0.0
+
+
 def _primary_video(streams):
     for s in streams or []:
         if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic"):
@@ -428,11 +448,12 @@ def whatsapp_problem(streams):
     return ", ".join(problems) or None
 
 
-def make_whatsapp_compatible(path, ffmpeg=None, ffprobe=None, log=None, should_stop=None):
+def make_whatsapp_compatible(path, ffmpeg=None, ffprobe=None, log=None, should_stop=None, progress=None):
     """Deixa o vídeo no padrão que o WhatsApp aceita: MP4 H.264 (yuv420p) + AAC-LC.
 
     Só mexe no arquivo quando precisa (HEVC/VP9/AV1, áudio diferente de AAC-LC ou
-    nenhuma faixa de áudio). Devolve (mudou, mensagem).
+    nenhuma faixa de áudio). Devolve (mudou, mensagem). Chama progress(fração) durante
+    a conversão, para a tela não ficar só em "Processando…"."
     """
     streams = probe_media_streams(path, ffprobe)
     if streams is None:
@@ -449,7 +470,7 @@ def make_whatsapp_compatible(path, ffmpeg=None, ffprobe=None, log=None, should_s
     video_ok = (video.get("codec_name") or "").lower() == "h264" and (video.get("pix_fmt") or "").lower() in WHATSAPP_PIX_FMTS
     audio_ok = bool(audio) and all(_aac_lc(s) for s in audio)
 
-    args = [exe, "-y", "-hide_banner", "-loglevel", "error", "-i", path]
+    args = [exe, "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-i", path]
     if not audio:  # vídeo mudo: acrescenta uma faixa silenciosa, senão o WhatsApp recusa
         args += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
     args += ["-map", f"0:{int(video.get('index', 0))}"]
@@ -471,18 +492,43 @@ def make_whatsapp_compatible(path, ffmpeg=None, ffprobe=None, log=None, should_s
     args.append(tmp)
     if log:
         log(f"Preparando o vídeo para o WhatsApp ({problem}): convertendo para H.264/AAC…")
+    dur = probe_duration(path, ffprobe) if progress else 0.0
     err = b""
     try:
-        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **_no_window())
-        while True:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_no_window())
+
+        def ler_progresso():
             try:
-                _, err = proc.communicate(timeout=0.5)
+                for line in iter(proc.stdout.readline, b""):
+                    if not progress or not dur:
+                        continue
+                    line = line.strip()
+                    if line.startswith(b"out_time_us="):
+                        try:
+                            us = int(line.split(b"=", 1)[1])
+                        except ValueError:
+                            continue
+                        progress(min(1.0, max(0.0, us / 1_000_000 / dur)))
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=ler_progresso, daemon=True).start()
+        while proc.poll() is None:
+            if should_stop and should_stop():
+                proc.kill()
                 break
-            except subprocess.TimeoutExpired:
-                if should_stop and should_stop():
-                    proc.kill()
-                    proc.communicate()
-                    raise Cancelado()
+            time.sleep(0.25)
+        try:
+            err = proc.stderr.read() if proc.stderr else b""
+        except Exception:  # noqa: BLE001
+            err = b""
+        proc.wait()
+        try:
+            proc.stdout.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if should_stop and should_stop():
+            raise Cancelado()
         if proc.returncode != 0:
             detail = short((err or b"").decode("utf-8", "replace").strip(), 300)
             return False, "Não foi possível converter o vídeo para o formato do WhatsApp." + ((" " + detail) if detail else "")
@@ -1399,16 +1445,19 @@ class Cancelado(yt_dlp.utils.DownloadCancelled):
 class CompatMP4PP(yt_dlp.postprocessor.PostProcessor):
     """Depois do download, garante um MP4 H.264/AAC (o formato que o WhatsApp aceita)."""
 
-    def __init__(self, downloader=None, should_stop=None):
+    def __init__(self, downloader=None, should_stop=None, on_progress=None):
         super().__init__(downloader)
         self._should_stop = should_stop
+        self._on_progress = on_progress
 
     def run(self, info):
         path = info.get("filepath") or ""
         if not path.lower().endswith(WHATSAPP_EXTS) or not os.path.isfile(path):
             return [], info
         try:
-            changed, msg = make_whatsapp_compatible(path, log=self.to_screen, should_stop=self._should_stop)
+            changed, msg = make_whatsapp_compatible(
+                path, log=self.to_screen, should_stop=self._should_stop, progress=self._on_progress
+            )
         except Cancelado:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1708,6 +1757,7 @@ class App(ctk.CTk):
         self.run_ids = set()
         self.run_ok = self.run_failed = 0   # resumo somado dos workers simultâneos
         self.run_active = 0
+        self.run_parallel = 1               # quantos workers estão rodando (lido pelas threads)
         self.skip = set()            # itens que o usuário mandou parar pelo X do cartão
         self.stopped = 0             # quantos foram interrompidos assim nesta rodada
         self.running = False
@@ -2584,8 +2634,9 @@ class App(ctk.CTk):
 
         row(5, "ou arquivo cookies.txt", cookie_row, "funciona com qualquer navegador")
         row(6, "Downloads simultâneos",
-            lambda p: menu(p, self.v_parallel, list(PARALLEL_LABELS.values()), width=180),
-            "quantos baixam ao mesmo tempo")
+            lambda p: menu(p, self.v_parallel, list(PARALLEL_LABELS.values()), width=180,
+                           command=self._on_parallel_change),
+            "vale na hora, mesmo com a fila rodando")
         self.lbl_ckhint = lbl(wrap, "", muted=True, size=12, anchor="w", justify="left", wraplength=760)
         self.lbl_ckhint.pack(anchor="w", padx=18, pady=(0, 4))
         self._refresh_cookie_hint()
@@ -3288,6 +3339,29 @@ class App(ctk.CTk):
         self.ent_url.insert(0, url)
         self._analyze()
 
+    def _on_parallel_change(self, _value=None):
+        self._save_cfg()
+        self._scale_workers()
+
+    def _scale_workers(self):
+        """Ajusta a fila em andamento: subir o número de downloads começa mais um worker na hora."""
+        if not self.running:
+            return
+        want = self._parallel_value()
+        alive = [w for w in self.workers if w.is_alive()]
+        extra = want - len(alive)
+        if extra <= 0:
+            self.v_status.set(f"Vale para a próxima fila ({want} ao mesmo tempo).")
+            return
+        with self.lock:
+            self.run_active += extra
+            self.run_parallel = want
+        for _ in range(extra):
+            t = threading.Thread(target=self._worker, daemon=True)
+            self.workers.append(t)
+            t.start()
+        self.v_status.set(f"Agora com {want} downloads ao mesmo tempo.")
+
     # ------------------------------------------------------------ reordenar a fila
     def _move_item(self, iid, delta):
         with self.lock:
@@ -3715,6 +3789,7 @@ class App(ctk.CTk):
                 factor = max(span, 0) / dur
 
         # --- limite de velocidade
+        rl_base = 0
         limit = self.v_limit.get().strip()
         if limit:
             rate = yt_dlp.utils.parse_bytes(limit)
@@ -3722,6 +3797,7 @@ class App(ctk.CTk):
                 messagebox.showwarning("Atenção", "Limite de velocidade inválido. Use, por exemplo, 500K ou 2M.")
                 return None
             opts["ratelimit"] = rate
+            rl_base = rate
 
         # --- metadados / miniatura (dependem do ffmpeg)
         if have_ff:
@@ -3740,7 +3816,7 @@ class App(ctk.CTk):
         if is_playlist:
             title = f"[Playlist] {title}"
         return {"url": url, "title": title, "desc": " · ".join(notes), "opts": opts, "playlist": is_playlist,
-                "est": est, "compat": compat}
+                "est": est, "compat": compat, "rl_base": rl_base}
 
     # ------------------------------------------------------------ fila
     def _reset_progress(self, item):
@@ -3851,6 +3927,7 @@ class App(ctk.CTk):
                 return
             self.run_ids = set(waiting)
         n = max(1, min(self._parallel_value(), len(waiting)))
+        self.run_parallel = n
         self.cancel.clear()
         self.skip.clear()
         self.stopped = 0
@@ -3896,7 +3973,7 @@ class App(ctk.CTk):
                     pass
 
     # ------------------------------------------------------------ download (thread)
-    def _download(self, item, opts, stop=None):
+    def _download(self, item, opts, stop=None, progress=None):
         """Baixa um item. Se o Facebook recusar o acesso, tenta de novo se passando por
         navegador (é o que costuma resolver lá; veja o issue 17906 do yt-dlp)."""
         target = impersonate_target()
@@ -3906,7 +3983,8 @@ class App(ctk.CTk):
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     if item.get("compat"):
                         ydl.add_post_processor(
-                            CompatMP4PP(ydl, should_stop=stop or self.cancel.is_set), when="after_move"
+                            CompatMP4PP(ydl, should_stop=stop or self.cancel.is_set, on_progress=progress),
+                            when="after_move",
                         )
                     return ydl.download([item["url"]])
             except Cancelado:
@@ -3934,13 +4012,19 @@ class App(ctk.CTk):
             item = self.items[iid]
             self.q.put(("state", iid, "Baixando", None))
             opts = dict(item["opts"])
+            base = item.get("rl_base") or 0
+            if base:  # o limite vale para a soma dos downloads simultâneos, não para cada um
+                opts["ratelimit"] = split_ratelimit(base, self.run_parallel)
             opts["logger"] = QLogger(self.q)
             opts["progress_hooks"] = [self._make_hook(iid)]
             opts["postprocessor_hooks"] = [self._make_pp_hook(iid)]
             self.q.put(("log", f"\n=== {item['title']}"))
             error = ""
             try:
-                code = self._download(item, opts, stop=lambda: self._stop_requested(iid))
+                code = self._download(
+                    item, opts, stop=lambda: self._stop_requested(iid),
+                    progress=lambda pct, i=iid: self.q.put(("pppct", i, pct)),
+                )
                 if self._stop_requested(iid):  # cancelaram durante a junção/conversão: não é "concluído"
                     raise Cancelado()
                 if code:
@@ -4082,6 +4166,12 @@ class App(ctk.CTk):
         status = it["status"]
         if status == "Baixando" and self._stop_requested(iid):
             row.set_state("Cancelando…", MUTED)
+        elif status == "Baixando" and it.get("pp"):
+            segs = int(time.time() - it.get("pp_started", time.time()))
+            if it.get("pp_pct") is not None:
+                row.set_state(f"Convertendo… {it['pp_pct'] * 100:.0f}%", ACCENT)
+            else:
+                row.set_state(f"Processando ({short(it.get('pp') or '', 18)}) {fmt_dur(segs)}", ACCENT)
         elif status == "Baixando":
             row.set_state(it.get("live") or "Baixando…", ACCENT)
         elif status in ("Concluído", "Concluído com avisos"):
@@ -4189,6 +4279,12 @@ class App(ctk.CTk):
         if self.tray_quit_requested:
             self.tray_quit_requested = False
             self._on_close()
+        agora = time.time()
+        if agora - getattr(self, "pp_tick", 0.0) >= 1.0:  # "Processando 01:23" anda com o relógio
+            self.pp_tick = agora
+            for iid, it in list(self.items.items()):
+                if it.get("pp") and it["status"] == "Baixando":
+                    self.dirty_rows.add(iid)
         dirty = False
         rows = set()
         try:
@@ -4205,7 +4301,17 @@ class App(ctk.CTk):
                     elif kind == "pp":
                         it = self.items.get(msg[1])
                         if it:
-                            it["row"].set_state("Processando…", ACCENT)
+                            it["pp"] = msg[2]
+                            it["pp_started"] = time.time()
+                            it["pp_pct"] = None
+                            rows.add(msg[1])
+                            dirty = True
+                    elif kind == "pppct":
+                        it = self.items.get(msg[1])
+                        if it:
+                            it["pp_pct"] = msg[2]
+                            rows.add(msg[1])
+                            dirty = True
                     elif kind == "state":
                         self._on_state(msg[1], msg[2], msg[3])
                         rows.add(msg[1])

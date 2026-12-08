@@ -2,6 +2,13 @@
 
 <!-- Ao publicar, crie a tag vX.Y.Z com o mesmo número desta primeira seção (veja CONTRIBUTING.md → Publicar uma versão). -->
 
+## [2.6.1]
+
+- **“Processando” agora mostra o que está acontecendo:** a etapa (por exemplo, a conversão para WhatsApp) aparece com **porcentagem e tempo decorrido**, em vez de um rótulo parado. A conversão de vídeos longos continua trabalhando — agora dá para acompanhar e cancelar.
+- **Limite de velocidade dividido:** com 2 ou 3 downloads ao mesmo tempo, o limite configurado é repartido entre eles, então a soma respeita o valor (antes cada um usava o limite inteiro).
+- **Mudar os downloads simultâneos vale na hora:** com a fila já rodando, aumentar o número começa mais um download imediatamente; diminuir vale para a próxima fila.
+- Corrigido: a fila lia a preferência de simultaneidade de dentro da thread de download, o que podia travá-la em alguns casos.
+
 ## [2.6.0]
 
 - **Downloads simultâneos:** em Configurações, escolha **1, 2 ou 3** downloads ao mesmo tempo. A velocidade no painel é a soma de todos, e o resumo só aparece quando o último terminar. **Cancelar** continua parando a fila inteira; o **✕** interrompe só o item escolhido.

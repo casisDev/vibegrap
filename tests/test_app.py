@@ -561,7 +561,7 @@ conc = {"now": 0, "max": 0, "started": 0}
 conc_lock = threading.Lock()
 
 
-def fake_download(item, opts, stop=None):
+def fake_download(item, opts, stop=None, progress=None):
     with conc_lock:
         conc["now"] += 1
         conc["started"] += 1
@@ -1421,6 +1421,33 @@ def drain():
             return out
 
 
+# pasta do updater: limpar antes de cada teste para não herdar arquivo de rodadas anteriores
+def upd_folder():
+    return os.path.join(tempfile.gettempdir(), "vibegrap-update")
+
+
+def limpar_upd():
+    for name in ("VibeGrap-Setup.exe", "VibeGrap-App.zip", "VibeGrap-App.zip.sha256"):
+        try:
+            os.remove(os.path.join(upd_folder(), name))
+        except OSError:
+            pass
+
+
+def ler_quando_pronto(path, esperado, tentativas=40):
+    """Lê o arquivo até o conteúdo bater (antivírus/gravação podem atrasar um instante)."""
+    for _ in range(tentativas):
+        try:
+            with open(path, "rb") as f:
+                if f.read() == esperado:
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+limpar_upd()
 drain()
 app._update_download_worker(pinfo)
 msgs = [m for m in drain() if m[0] == "upd"]
@@ -1442,16 +1469,18 @@ appd2 = make_app("app_flow2")
 open(os.path.join(appd2, fake_exe_name), "wb").write(b"MZ-antigo")
 g.exe_dir = lambda: appd2
 pstate["sha"] = "f" * 64
+limpar_upd()
 drain()
 app._update_download_worker(pinfo)
 msgs = [m for m in drain() if m[0] == "upd"]
 txts = [m for m in msgs if m[1] == "txt"]
 done2 = msgs[-1]
-check("leve: pacote com problema -> avisa e baixa o instalador completo", txts and done2[1] == "done" and done2[3] is None and len(done2) == 4
-      and open(done2[2], "rb").read() == SETUP_BYTES and open(os.path.join(appd2, fake_exe_name), "rb").read() == b"MZ-antigo", (txts, done2))
+check("leve: pacote com problema -> avisa e baixa o instalador completo", len(txts) == 1 and done2[1] == "done" and done2[3] is None and len(done2) == 4
+      and ler_quando_pronto(done2[2], SETUP_BYTES) and open(os.path.join(appd2, fake_exe_name), "rb").read() == b"MZ-antigo", (txts, done2))
 pstate["sha"] = _hl.sha256(GZ).hexdigest()
 
 # pacote leve falha e não há instalador na Release -> erro mostrado
+limpar_upd()
 drain()
 pstate["sha"] = "f" * 64
 app._update_download_worker(dict(pinfo, asset_url=None))
@@ -1790,6 +1819,31 @@ check("fila: reordenar item em andamento é ignorado", [app.items[i]["title"] fo
 for iid in list(app.order):
     app.items[iid]["status"] = "Aguardando"
     app._remove_item(iid)
+
+# ------------------------------------------------------------ limite dividido e processamento
+check("limite: dividido entre downloads simultâneos",
+      g.split_ratelimit(2_097_152, 1) == 2_097_152 and g.split_ratelimit(2_097_152, 2) == 1_048_576
+      and g.split_ratelimit(3_000_000, 3) == 1_000_000 and g.split_ratelimit(0, 2) == 0,
+      (g.split_ratelimit(2_097_152, 2), g.split_ratelimit(3_000_000, 3)))
+app.running = False
+app.v_limit.set("2M")
+item_rl = app._build_item("https://example.test/v")
+check("limite: guardado no item para dividir na fila", item_rl and item_rl["rl_base"] == 2 * 1024 * 1024,
+      item_rl and item_rl.get("rl_base"))
+app.v_limit.set("")
+
+iid_pp = app._add_item({"url": "pp", "title": "pp", "desc": "d", "opts": {}, "playlist": False, "est": 1})
+app.items[iid_pp]["status"] = "Baixando"
+app.items[iid_pp].update(pp="Merger", pp_started=time.time() - 65, pp_pct=None)
+app._refresh_row(iid_pp)
+lbl_pp = txt(app.items[iid_pp]["row"].lbl_state)
+check("fila: processamento mostra a etapa e o tempo", "Merger" in lbl_pp and "1:05" in lbl_pp, lbl_pp)
+app.items[iid_pp]["pp_pct"] = 0.42
+app._refresh_row(iid_pp)
+lbl_pp = txt(app.items[iid_pp]["row"].lbl_state)
+check("fila: conversão mostra a porcentagem", "42%" in lbl_pp, lbl_pp)
+app.items[iid_pp]["status"] = "Aguardando"
+app._remove_item(iid_pp)
 
 # ------------------------------------------------------------ velocidade somada
 app.items.clear(); app.order.clear(); app.run_ids.clear()
